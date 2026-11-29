@@ -104,8 +104,9 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
   - Configurable **Resolution Scale** (`1.0x 480p` / `1.5x 720p` / `2.0x 960p`), **Anisotropic 8x Filtering**, **Frame Rate Cap** (`60` / `30 FPS`), and **Balanced Peripheral Motion Blur**.
 - **Xbox DirectSound & XACT Software Mixer (`sdk/runtime/xdk/dsound.cpp`)**
   - Full HLE DirectSound buffer and stream mixer on Apple Audio Queue Services (`48 kHz` stereo float) with Xbox ADPCM/PCM decoding, 3D surround-to-stereo downmix, submix pitch bending (engine RPM), envelopes, and clean async `FlushEx` stream lifecycles.
-- **Pre-Launch Setup & File Integrity Screen (`ios-app/ViewController.mm`)**
-  - Soft dark-graphite launcher that scans your `Documents` folder for `default.xbe` and game assets (`GAME FILES DETECTED` / `NOT DETECTED` with live **Re-Scan**) before starting the game.
+- **Pre-Launch Setup, Direct ISO Support & File Integrity Screen (`ios-app/ViewController.mm`)**
+  - Supports loading **direct Xbox `.iso` / `.xiso` disc images** (both full Redump ISOs and XISOs — **no PC or extraction required**) as well as extracted `default.xbe` folders.
+  - Built-in **`IMPORT ISO`** picker lets you select your Xbox `.iso`/`.xiso` directly from the iOS **Files** app, verify `default.xbe` inside the image (`GAME ISO DETECTED`), and launch immediately while keeping save data separate in `save/E/UDATA/54540079/`.
   - Lets you configure resolution, filtering, FPS cap, motion blur, minimap position, steering mode, FPS overlay, and audio before entering the game.
 - **iOS Liquid Glass Touch HUD & Live Minimap Editor (`sdk/runtime/app/ios_touch_controls.mm`)**
   - Custom translucent **iOS Liquid Glass** button icon set (gas/brake pedals, analog stick / steer arrows, handbrake, nitro, special ability, camera, look back, headlights, next track, pause, map, and menu controls).
@@ -122,25 +123,27 @@ No jailbreak and **no JIT** are required.
 
 ### Requirements
 - **Device:** iPhone or iPad with ARM64 Apple Silicon (iOS / iPadOS **13.0+**, 60 FPS recommended on A12 / iPhone XS or newer).
-- **Game Copy:** Your own legally obtained original Xbox copy of **Midnight Club 3: DUB Edition Remix** (`default.xbe` + extracted game asset folders, ~4.5 GB).
+- **Game Copy:** Your own legally obtained original Xbox copy of **Midnight Club 3: DUB Edition Remix** — either a single **`.iso` / `.xiso` disc image** *(recommended — no PC or extraction required!)* or an extracted `default.xbe` + game folders (~4.5 GB).
 - **Sideloading Tool:** AltStore, SideStore, Sideloadly, TrollStore, Feather, or Xcode.
 
 ### Step-by-Step Setup
 1. **Download the `.ipa`** from the [Releases](https://github.com/Prams43/Midnight3Metal/releases/latest) page (or build it yourself with Xcode / `.github/workflows/ios-build.yml`).
 2. **Sign & install** the `.ipa` onto your iPhone or iPad using your preferred sideloading tool.
-3. **Copy your game files** into the app's `Documents` folder:
-   - Open the iOS **Files** app → **On My iPhone** (or **On My iPad**) → **`MC3 Remix`** *(or transfer via Finder / iTunes File Sharing over USB)*.
-   - Place **`default.xbe`** and all extracted Xbox game folders directly inside **`MC3 Remix/`**:
-     ```text
-     On My iPhone/MC3 Remix/
-     ├── default.xbe
-     ├── assets_x.dat          (and all other extracted Xbox game files/folders)
-     ├── ...
-     └── save/                 (created automatically by the app)
-         └── E/UDATA/54540079/ (your Xbox profile & career saves)
-     ```
+3. **Add your Xbox game image (no extraction needed!) or extracted files:**
+   - **Option A — Direct `.iso` / `.xiso` (Easiest, no PC needed):**
+     - Launch `MC3 Remix`, tap **`IMPORT ISO`**, and select your Xbox `.iso` or `.xiso` from the iOS **Files** app *(or manually place the `.iso` inside **Files → On My iPhone → `MC3 Remix/`**)*.
+   - **Option B — Extracted Xbox files:**
+     - Place **`default.xbe`** and all extracted Xbox game folders directly inside **Files → On My iPhone → `MC3 Remix/`**.
+   ```text
+   On My iPhone/MC3 Remix/
+   ├── MidnightClub3Remix.iso    (Option A: single Xbox ISO/XISO — no extraction needed!)
+   │   — OR —
+   ├── default.xbe + assets_x.dat (Option B: extracted Xbox files)
+   └── save/                     (created automatically by the app in both modes)
+       └── E/UDATA/54540079/     (your Xbox profile & career saves)
+   ```
 4. **Launch `MC3 Remix`** in landscape orientation:
-   - Confirm the launcher shows **`GAME FILES DETECTED`** in green.
+   - Confirm the launcher shows **`GAME ISO DETECTED`** (or **`GAME FILES DETECTED`**) in green.
    - Choose your preferred Resolution Scale (`1.0x` / `1.5x` / `2.0x`), Texture Filtering, Frame Rate Limit, Motion Blur, and Steering style, then tap **`PLAY GAME`**.
 
 ---

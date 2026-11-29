@@ -7,6 +7,7 @@
 #include "cpu/x86_context.h"
 #include "gpu/backend.h"
 #include "gpu/metal.h"
+#include "kernel/disc.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 #import <CommonCrypto/CommonDigest.h>
@@ -85,16 +86,21 @@ static void InstallCrashHandler() {
     for (int s : {SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP}) sigaction(s, &sa, nullptr);
 }
 
-static NSString* ComputeFileSha1(NSString* path) {
-    NSData* data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
-    if (!data || data.length < 4) return nil;
+static NSString* ComputeBytesSha1(const void* bytes, size_t length) {
+    if (!bytes || length < 4) return nil;
     unsigned char digest[CC_SHA1_DIGEST_LENGTH];
-    CC_SHA1(data.bytes, static_cast<CC_LONG>(data.length), digest);
+    CC_SHA1(bytes, static_cast<CC_LONG>(length), digest);
     NSMutableString* hex = [NSMutableString stringWithCapacity:CC_SHA1_DIGEST_LENGTH * 2];
     for (int i = 0; i < CC_SHA1_DIGEST_LENGTH; ++i) {
         [hex appendFormat:@"%02x", digest[i]];
     }
     return hex;
+}
+
+static NSString* ComputeFileSha1(NSString* path) {
+    NSData* data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+    if (!data || data.length < 4) return nil;
+    return ComputeBytesSha1(data.bytes, data.length);
 }
 
 static BOOL HasValidXbeHeader(NSString* path) {
@@ -114,7 +120,7 @@ static BOOL HasValidXbeHeader(NSString* path) {
 + (Class)layerClass { return [CAMetalLayer class]; }
 @end
 
-@interface ViewController ()
+@interface ViewController () <UIDocumentPickerDelegate>
 @property (strong, nonatomic) UIView* touchControlsOverlay;
 @property (strong, nonatomic) CADisplayLink* displayLink;
 @property (nonatomic) double startTime;
@@ -129,7 +135,9 @@ static BOOL HasValidXbeHeader(NSString* path) {
 
     NSString* _docsDir;
     NSString* _detectedXbePath;
+    NSString* _detectedIsoPath;
     BOOL _filesReady;
+    BOOL _importingIso;
 
     // Pre-launch setup & settings UI
     UIView* _launcherView;
@@ -140,6 +148,7 @@ static BOOL HasValidXbeHeader(NSString* path) {
     UIView* _statusBadge;
     UILabel* _statusTitleLabel;
     UILabel* _statusDetailLabel;
+    UIButton* _importIsoButton;
     UIButton* _rescanButton;
     UIButton* _playButton;
 
@@ -337,10 +346,21 @@ static BOOL HasValidXbeHeader(NSString* path) {
     _statusDetailLabel.numberOfLines = 0;
     [_statusBadge addSubview:_statusDetailLabel];
 
+    _importIsoButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_importIsoButton setTitle:@"IMPORT ISO" forState:UIControlStateNormal];
+    [_importIsoButton setTitleColor:[UIColor colorWithRed:0.86 green:0.92 blue:0.98 alpha:1.0] forState:UIControlStateNormal];
+    _importIsoButton.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightBold];
+    _importIsoButton.backgroundColor = [UIColor colorWithRed:0.165 green:0.220 blue:0.300 alpha:0.95];
+    _importIsoButton.layer.cornerRadius = 11.0;
+    _importIsoButton.layer.borderWidth = 1.0;
+    _importIsoButton.layer.borderColor = [UIColor colorWithRed:0.50 green:0.70 blue:0.92 alpha:0.38].CGColor;
+    [_importIsoButton addTarget:self action:@selector(importIsoPressed:) forControlEvents:UIControlEventTouchUpInside];
+    [_leftCard addSubview:_importIsoButton];
+
     _rescanButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [_rescanButton setTitle:@"RE-SCAN FILES" forState:UIControlStateNormal];
+    [_rescanButton setTitle:@"RE-SCAN" forState:UIControlStateNormal];
     [_rescanButton setTitleColor:[UIColor colorWithRed:0.82 green:0.89 blue:0.96 alpha:1.0] forState:UIControlStateNormal];
-    _rescanButton.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightBold];
+    _rescanButton.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightBold];
     _rescanButton.backgroundColor = [UIColor colorWithRed:0.155 green:0.185 blue:0.235 alpha:0.95];
     _rescanButton.layer.cornerRadius = 11.0;
     _rescanButton.layer.borderWidth = 1.0;
@@ -480,7 +500,10 @@ static BOOL HasValidXbeHeader(NSString* path) {
     _statusTitleLabel.frame = CGRectMake(12.0, 10.0, liw - 24.0, 18.0);
     _statusDetailLabel.frame = CGRectMake(12.0, 30.0, liw - 24.0, MAX(36.0, badgeH - 38.0));
 
-    _rescanButton.frame = CGRectMake(lp, rescanY, liw, rescanH);
+    const CGFloat btnGap = 8.0;
+    const CGFloat halfBtnW = std::floor((liw - btnGap) * 0.5);
+    _importIsoButton.frame = CGRectMake(lp, rescanY, halfBtnW, rescanH);
+    _rescanButton.frame = CGRectMake(lp + halfBtnW + btnGap, rescanY, liw - halfBtnW - btnGap, rescanH);
     _playButton.frame = CGRectMake(lp, playY, liw, playH);
 
     // Right column scrollable settings layout
@@ -626,11 +649,65 @@ static BOOL HasValidXbeHeader(NSString* path) {
 }
 
 - (void)scanGameFiles {
+    if (_importingIso) return;
     NSFileManager* fm = [NSFileManager defaultManager];
-
-    // Locate default.xbe (case-insensitive in Documents, or fallback in bundle)
-    NSString* xbePath = nil;
     NSArray<NSString*>* topItems = [fm contentsOfDirectoryAtPath:_docsDir error:nil] ?: @[];
+
+    // 1. Check for a direct Xbox disc image (.iso / .xiso) first — no extraction or PC needed.
+    NSString* badIsoName = nil;
+    NSString* badIsoErr = nil;
+    for (NSString* name in topItems) {
+        NSString* low = name.lowercaseString;
+        if ([low hasPrefix:@"."] || (![low hasSuffix:@".iso"] && ![low hasSuffix:@".xiso"])) continue;
+        NSString* full = [_docsDir stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:full isDirectory:&isDir] || isDir) continue;
+        kernel::Disc disc;
+        std::string err;
+        if (!disc.Open([full UTF8String], err)) {
+            if (!badIsoName) {
+                badIsoName = name;
+                badIsoErr = [NSString stringWithUTF8String:err.c_str()];
+            }
+            continue;
+        }
+        std::vector<uint8_t> xbeBytes;
+        const bool hasXbe = disc.Load("default.xbe", xbeBytes) && xbeBytes.size() >= 4 &&
+                            xbeBytes[0] == 'X' && xbeBytes[1] == 'B' && xbeBytes[2] == 'E' && xbeBytes[3] == 'H';
+        if (!hasXbe) {
+            if (!badIsoName) {
+                badIsoName = name;
+                badIsoErr = @"missing valid default.xbe inside ISO";
+            }
+            continue;
+        }
+        NSString* sha1 = ComputeBytesSha1(xbeBytes.data(), xbeBytes.size());
+        const BOOL xbeVerified = (sha1 != nil && [sha1.lowercaseString isEqualToString:kExpectedXbeSha1]);
+        NSDictionary* attrs = [fm attributesOfItemAtPath:full error:nil];
+        const double isoGb = double([attrs fileSize]) / (1024.0 * 1024.0 * 1024.0);
+
+        _detectedIsoPath = full;
+        _detectedXbePath = nil;
+        _filesReady = YES;
+
+        _statusBadge.backgroundColor = [UIColor colorWithRed:0.105 green:0.185 blue:0.168 alpha:0.92];
+        _statusBadge.layer.borderColor = [UIColor colorWithRed:0.36 green:0.66 blue:0.55 alpha:0.52].CGColor;
+        _statusTitleLabel.text = @"● GAME ISO DETECTED";
+        _statusTitleLabel.textColor = [UIColor colorWithRed:0.56 green:0.85 blue:0.72 alpha:1.0];
+        _statusDetailLabel.text = [NSString stringWithFormat:
+            @"Image: %@ (%.2f GB)\nExecutable: default.xbe (%@)\nStatus: Ready to launch (direct ISO).",
+            name, isoGb, xbeVerified ? @"Verified Retail" : @"Valid XBE"];
+
+        _playButton.enabled = YES;
+        [_playButton setTitle:@"PLAY GAME" forState:UIControlStateNormal];
+        _playButton.backgroundColor = [UIColor colorWithRed:0.20 green:0.50 blue:0.42 alpha:1.0];
+        _playButton.layer.borderColor = [UIColor colorWithRed:0.48 green:0.80 blue:0.70 alpha:0.52].CGColor;
+        return;
+    }
+
+    // 2. Fallback: locate extracted default.xbe (case-insensitive in Documents, or fallback in bundle)
+    _detectedIsoPath = nil;
+    NSString* xbePath = nil;
     for (NSString* name in topItems) {
         if ([name.lowercaseString isEqualToString:@"default.xbe"]) {
             xbePath = [_docsDir stringByAppendingPathComponent:name];
@@ -653,6 +730,7 @@ static BOOL HasValidXbeHeader(NSString* path) {
     for (NSString* name in topItems) {
         NSString* low = name.lowercaseString;
         if ([low isEqualToString:@"save"] || [low hasPrefix:@"mc2_career"] || [low hasPrefix:@"."]) continue;
+        if ([low hasSuffix:@".iso"] || [low hasSuffix:@".xiso"]) continue;
         NSString* full = [_docsDir stringByAppendingPathComponent:name];
         BOOL isDir = NO;
         if (![fm fileExistsAtPath:full isDirectory:&isDir]) continue;
@@ -701,8 +779,8 @@ static BOOL HasValidXbeHeader(NSString* path) {
         _statusTitleLabel.text = @"▲ GAME ASSETS NOT DETECTED";
         _statusTitleLabel.textColor = [UIColor colorWithRed:0.90 green:0.77 blue:0.48 alpha:1.0];
         _statusDetailLabel.text =
-            @"default.xbe was found, but game asset files (assets_x.dat / folders) are missing.\n"
-            @"Copy all extracted Xbox game files into:\nFiles → On My iPhone → MC3 Remix";
+            @"default.xbe was found, but game asset files are missing.\n"
+            @"Tap IMPORT ISO to select an Xbox .iso/.xiso, or copy all extracted files into:\nFiles → On My iPhone → MC3 Remix";
 
         _playButton.enabled = NO;
         [_playButton setTitle:@"GAME FILES REQUIRED" forState:UIControlStateDisabled];
@@ -713,15 +791,136 @@ static BOOL HasValidXbeHeader(NSString* path) {
         _statusBadge.layer.borderColor = [UIColor colorWithRed:0.76 green:0.39 blue:0.42 alpha:0.52].CGColor;
         _statusTitleLabel.text = @"✕ GAME FILES NOT DETECTED";
         _statusTitleLabel.textColor = [UIColor colorWithRed:0.92 green:0.59 blue:0.61 alpha:1.0];
-        _statusDetailLabel.text = xbeFound
-            ? @"default.xbe is invalid or corrupted.\nReplace it with a valid Xbox copy in:\nFiles → On My iPhone → MC3 Remix"
-            : @"No Xbox game files found.\nCopy default.xbe and game folders into:\nFiles → On My iPhone → MC3 Remix";
+        if (badIsoName) {
+            _statusDetailLabel.text = [NSString stringWithFormat:
+                @"Found %@, but it is not a valid Xbox ISO/XISO (%@).\nTap IMPORT ISO to pick a valid Xbox .iso/.xiso.",
+                badIsoName, badIsoErr ?: @"invalid format"];
+        } else {
+            _statusDetailLabel.text = xbeFound
+                ? @"default.xbe is invalid or corrupted.\nTap IMPORT ISO or replace default.xbe in:\nFiles → On My iPhone → MC3 Remix"
+                : @"No Xbox game files found.\nTap IMPORT ISO to pick an Xbox .iso/.xiso, or copy extracted files into:\nFiles → On My iPhone → MC3 Remix";
+        }
 
         _playButton.enabled = NO;
         [_playButton setTitle:@"GAME FILES NOT DETECTED" forState:UIControlStateDisabled];
         _playButton.backgroundColor = [UIColor colorWithRed:0.15 green:0.17 blue:0.21 alpha:1.0];
         _playButton.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
     }
+}
+
+- (void)importIsoPressed:(UIButton*)sender {
+    (void)sender;
+    if (_importingIso || _gameBooted) return;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    UIDocumentPickerViewController* picker =
+        [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.data", @"public.item"]
+                                                               inMode:UIDocumentPickerModeImport];
+#pragma clang diagnostic pop
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    picker.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController*)controller didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
+    (void)controller;
+    NSURL* srcUrl = urls.firstObject;
+    if (!srcUrl || _importingIso || _gameBooted) return;
+
+    const BOOL scoped = [srcUrl startAccessingSecurityScopedResource];
+    NSString* fileName = srcUrl.lastPathComponent ?: @"mc3_remix.iso";
+    NSString* lowName = fileName.lowercaseString;
+    if (![lowName hasSuffix:@".iso"] && ![lowName hasSuffix:@".xiso"]) {
+        fileName = [fileName stringByAppendingString:@".iso"];
+    }
+
+    // Validate Xbox ISO/XISO header before copying gigabytes of data.
+    kernel::Disc probe;
+    std::string probeErr;
+    const bool validIso = probe.Open([srcUrl.path UTF8String], probeErr) && probe.Find("default.xbe") != nullptr;
+    if (!validIso) {
+        if (scoped) [srcUrl stopAccessingSecurityScopedResource];
+        _statusBadge.backgroundColor = [UIColor colorWithRed:0.21 green:0.12 blue:0.13 alpha:0.92];
+        _statusBadge.layer.borderColor = [UIColor colorWithRed:0.76 green:0.39 blue:0.42 alpha:0.52].CGColor;
+        _statusTitleLabel.text = @"✕ INVALID ISO IMAGE";
+        _statusTitleLabel.textColor = [UIColor colorWithRed:0.92 green:0.59 blue:0.61 alpha:1.0];
+        _statusDetailLabel.text = [NSString stringWithFormat:
+            @"%@ is not a valid Xbox ISO/XISO (%s).\nPlease select an original Xbox ISO or XISO of Midnight Club 3.",
+            srcUrl.lastPathComponent ?: @"Selected file",
+            probeErr.empty() ? "default.xbe not found" : probeErr.c_str()];
+        return;
+    }
+
+    _importingIso = YES;
+    _playButton.enabled = NO;
+    _importIsoButton.enabled = NO;
+    _rescanButton.enabled = NO;
+    _statusBadge.backgroundColor = [UIColor colorWithRed:0.13 green:0.17 blue:0.24 alpha:0.94];
+    _statusBadge.layer.borderColor = [UIColor colorWithRed:0.42 green:0.66 blue:0.90 alpha:0.52].CGColor;
+    _statusTitleLabel.text = @"● IMPORTING XBOX ISO...";
+    _statusTitleLabel.textColor = [UIColor colorWithRed:0.64 green:0.82 blue:0.98 alpha:1.0];
+    _statusDetailLabel.text = [NSString stringWithFormat:@"Importing %@...\nPlease keep the app open.", fileName];
+
+    NSString* dstPath = [_docsDir stringByAppendingPathComponent:fileName];
+    NSURL* dstUrl = [NSURL fileURLWithPath:dstPath];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileManager* fm = [NSFileManager defaultManager];
+        [fm removeItemAtURL:dstUrl error:nil];
+
+        NSError* moveErr = nil;
+        BOOL ok = [fm moveItemAtURL:srcUrl toURL:dstUrl error:&moveErr];
+        if (!ok) {
+            // Stream-copy in 4 MB chunks with live progress so large 4.5 GB ISOs stay responsive.
+            NSDictionary* attrs = [fm attributesOfItemAtPath:srcUrl.path error:nil];
+            const uint64_t totalBytes = [attrs fileSize];
+            NSInputStream* inStream = [NSInputStream inputStreamWithURL:srcUrl];
+            NSOutputStream* outStream = [NSOutputStream outputStreamWithURL:dstUrl append:NO];
+            [inStream open];
+            [outStream open];
+            std::vector<uint8_t> buf(4 * 1024 * 1024);
+            uint64_t copied = 0;
+            int lastPct = -1;
+            ok = YES;
+            while (ok) {
+                NSInteger n = [inStream read:buf.data() maxLength:buf.size()];
+                if (n < 0) { ok = NO; break; }
+                if (n == 0) break;
+                NSInteger written = 0;
+                while (written < n) {
+                    NSInteger w = [outStream write:buf.data() + written maxLength:static_cast<NSUInteger>(n - written)];
+                    if (w <= 0) { ok = NO; break; }
+                    written += w;
+                }
+                copied += static_cast<uint64_t>(written);
+                if (totalBytes > 0) {
+                    const int pct = std::min<int>(100, int((copied * 100ull) / totalBytes));
+                    if (pct != lastPct) {
+                        lastPct = pct;
+                        const double curGb = double(copied) / (1024.0 * 1024.0 * 1024.0);
+                        const double totGb = double(totalBytes) / (1024.0 * 1024.0 * 1024.0);
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            self->_statusDetailLabel.text = [NSString stringWithFormat:
+                                @"Importing %@... %d%% (%.2f / %.2f GB)\nPlease keep the app open.",
+                                fileName, pct, curGb, totGb];
+                        });
+                    }
+                }
+            }
+            [inStream close];
+            [outStream close];
+            if (!ok) [fm removeItemAtURL:dstUrl error:nil];
+        }
+        if (scoped) [srcUrl stopAccessingSecurityScopedResource];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_importingIso = NO;
+            self->_importIsoButton.enabled = YES;
+            self->_rescanButton.enabled = YES;
+            [self scanGameFiles];
+        });
+    });
 }
 
 - (void)rescanPressed:(UIButton*)sender {
@@ -731,19 +930,39 @@ static BOOL HasValidXbeHeader(NSString* path) {
 
 - (void)playPressed:(UIButton*)sender {
     (void)sender;
-    if (!_filesReady || !_detectedXbePath || _gameBooted) return;
+    if (!_filesReady || (!_detectedIsoPath && !_detectedXbePath) || _gameBooted || _importingIso) return;
     [self applyAndSaveLauncherSettings];
     _playButton.enabled = NO;
+    _importIsoButton.enabled = NO;
+    _rescanButton.enabled = NO;
     [_playButton setTitle:@"LAUNCHING..." forState:UIControlStateDisabled];
 
-    NSData* raw = [NSData dataWithContentsOfFile:_detectedXbePath];
-    if (!raw || raw.length == 0) {
-        [self scanGameFiles];
-        return;
+    std::vector<uint8_t> xbeBytes;
+    if (_detectedIsoPath) {
+        auto disc = std::make_unique<kernel::Disc>();
+        std::string err;
+        if (!disc->Open([_detectedIsoPath UTF8String], err) || !disc->Load("default.xbe", xbeBytes) || xbeBytes.empty()) {
+            LOGE("[BOOT] ISO open/load failed for %s: %s", [_detectedIsoPath UTF8String], err.c_str());
+            _importIsoButton.enabled = YES;
+            _rescanButton.enabled = YES;
+            [self scanGameFiles];
+            return;
+        }
+        kernel::MountDisc(std::move(disc));
+        LOGI("[BOOT] Mounted Xbox ISO: %s", [_detectedIsoPath UTF8String]);
+    } else {
+        kernel::MountDisc(nullptr);
+        NSData* raw = [NSData dataWithContentsOfFile:_detectedXbePath];
+        if (!raw || raw.length == 0) {
+            _importIsoButton.enabled = YES;
+            _rescanButton.enabled = YES;
+            [self scanGameFiles];
+            return;
+        }
+        xbeBytes.assign(static_cast<const uint8_t*>(raw.bytes),
+                        static_cast<const uint8_t*>(raw.bytes) + raw.length);
     }
 
-    std::vector<uint8_t> xbeBytes(static_cast<const uint8_t*>(raw.bytes),
-                                  static_cast<const uint8_t*>(raw.bytes) + raw.length);
     std::string gameDir = [_docsDir UTF8String];
     std::string dataDir = [[_docsDir stringByAppendingPathComponent:@"save"] UTF8String];
     [[NSFileManager defaultManager] createDirectoryAtPath:[_docsDir stringByAppendingPathComponent:@"save"]
@@ -755,6 +974,9 @@ static BOOL HasValidXbeHeader(NSString* path) {
     LOGI("[BOOT] default.xbe -> %s (ep=0x%08X)", booted ? "OK" : "FAILED", X86EntryPoint);
 
     if (!_gameBooted) {
+        kernel::MountDisc(nullptr);
+        _importIsoButton.enabled = YES;
+        _rescanButton.enabled = YES;
         [self scanGameFiles];
         return;
     }

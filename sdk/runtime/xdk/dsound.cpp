@@ -707,7 +707,15 @@ Voice* Find(uint32_t obj) {
 void Route(Voice& v, uint32_t out) {
     v.output = out;
     Voice* s = Find(out);
-    if (!s || !(s->flags & 0x82000)) return;
+    if (!s || !(s->flags & 0x82000)) {
+        // Detaching a submix (SetOutputBuffer(NULL)): restore default speaker mixbins if the voice
+        // has no bins left so pooled one-shot SFX buffers (collisions/impacts) are never left silent.
+        if (!out && v.nbins == 0) {
+            SetBins(v, 0);
+            if (v.head_mb == 0) v.headroom = DefaultHeadroom(v.flags);
+        }
+        return;
+    }
     v.nbins = 0;
     v.sub_mb = int32_t(std::lround(-2000.0 * std::log10(double(std::max<uint32_t>(v.channels, 1)))));
     // Voices routed into a 3D submix (engine/NOS/crash SFX) use unity send headroom unless SetHeadroom was explicitly called.
@@ -984,7 +992,7 @@ BUFFER(SetBufferData, 3) {
     return 0;
 }
 BUFFER(Play, 4) {
-    g_buf_play.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t pn = g_buf_play.fetch_add(1, std::memory_order_relaxed) + 1;
     if (!v.playing || v.eg_out >= 0) {  // a voice that plays on keeps its envelope where it is
         v.eg_at = 0;
         v.eg_out = -1;
@@ -993,6 +1001,18 @@ BUFFER(Play, 4) {
     v.looping = a[3] & 1;
     if (a[3] & 2) v.pos = 0;
     v.sync = a[3] & 4;
+    if (!v.looping && pn > 120) {
+        static std::atomic<int> os_logged{0};
+        if (os_logged.fetch_add(1, std::memory_order_relaxed) < 12) {
+            float g[2][2];
+            Levels(v, g);
+            const float gain = std::max({g[0][0], g[0][1], g[1][0], g[1][1]});
+            LOGR("dsound: oneshot Play obj=%08X fl=%X tag=%X %uch %uHz->%.0f dat=%08X len=%u pos=%.0f vol=%d hd=%d sub=%d out=%08X nb=%u u3=%d eg=%u/%u gain=%.4f",
+                 v.obj, v.flags, v.tag, v.channels, v.rate, Rate(v), v.data, v.play_len, v.pos,
+                 v.vol_mb, v.head_mb, v.sub_mb, v.output, unsigned(v.nbins), int(v.use_d3),
+                 v.eg_mode, v.eg[4], gain);
+        }
+    }
     return 0;
 }
 BUFFER(Stop, 1) {
@@ -1499,8 +1519,9 @@ void LogDrivingSnapshot(const char* tag) {
     int shown = 0;
     for (auto& [obj, v] : g_voices) {
         if (v.stream) continue;
-        if (!v.playing && !(v.flags & 0x82000) && shown >= 8) continue;
-        if (shown++ >= 20) break;
+        // Prioritize all active playing buffers (especially one-shot collision/impact SFX) and submixes.
+        if (!v.playing && !(v.flags & 0x82000)) continue;
+        if (shown++ >= 28) break;
         float g[2][2];
         Levels(v, g);
         const float gain = std::max({g[0][0], g[0][1], g[1][0], g[1][1]});
