@@ -30,11 +30,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check Apple build tools
+      - name: Check Apple build tools & install ccache
         run: |
           xcodebuild -version
           cmake --version
           xcrun --sdk iphoneos --show-sdk-version
+          if ! command -v ccache >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ccache
+          fi
+          ccache --version
+
+      - name: Cache xbe_recomp host binary
+        id: cache-recomp
+        uses: actions/cache@v4
+        with:
+          path: build-recomp-host/xbe_recomp
+          key: xbe-recomp-${{ runner.os }}-${{ hashFiles('sdk/tools/recomp/**', 'sdk/runtime/xbe/**') }}
+
+      - name: Cache iOS compiler objects (ccache)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ios-ccache-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ios-ccache-${{ runner.os }}-
 
       - name: Optional recompile from default.xbe
         env:
@@ -62,9 +81,12 @@ jobs:
             echo "SHA1 mismatch: got $ACTUAL_SHA1, expected $EXPECTED_SHA1"
             exit 1
           fi
-          echo "Verified default.xbe ($ACTUAL_SHA1). Building xbe_recomp on macOS..."
-          mkdir -p build-recomp-src
-          cat > build-recomp-src/CMakeLists.txt << 'EOF'
+          if [ -x build-recomp-host/xbe_recomp ]; then
+            echo "Verified default.xbe ($ACTUAL_SHA1). Reusing cached xbe_recomp..."
+          else
+            echo "Verified default.xbe ($ACTUAL_SHA1). Building xbe_recomp on macOS..."
+            mkdir -p build-recomp-src
+            cat > build-recomp-src/CMakeLists.txt << 'EOF'
           cmake_minimum_required(VERSION 3.25)
           project(xbe_recomp_host LANGUAGES C CXX)
           set(CMAKE_CXX_STANDARD 20)
@@ -80,28 +102,69 @@ jobs:
           target_include_directories(xbe_recomp PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../sdk/runtime" "${CMAKE_CURRENT_LIST_DIR}/../sdk/tools/recomp")
           target_link_libraries(xbe_recomp PRIVATE Zydis tomlplusplus::tomlplusplus)
           EOF
-          cmake -S build-recomp-src -B build-recomp-host -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-recomp-host --target xbe_recomp -j
+            cmake -S build-recomp-src -B build-recomp-host -DCMAKE_BUILD_TYPE=Release
+            cmake --build build-recomp-host --target xbe_recomp -j
+          fi
           ./build-recomp-host/xbe_recomp config/game.toml --xdk sdk/xdk
           ls -la generated/game/
 
       - name: Configure iOS app target
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
         run: |
+          CCACHE_BIN="$(command -v ccache)"
+          echo "Using ccache at: $CCACHE_BIN"
+          cat > "$RUNNER_TEMP/ccache-cc" << EOF
+          #!/bin/sh
+          export CCACHE_DIR="$RUNNER_TEMP/ccache"
+          export CCACHE_MAXSIZE="4G"
+          export CCACHE_COMPRESS="1"
+          export CCACHE_NOHASHDIR="1"
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          export CCACHE_SLOPPINESS="pch_defines,time_macros,clang_index_store,file_stat_matches,include_file_ctime,include_file_mtime"
+          exec "$CCACHE_BIN" /usr/bin/clang "\$@"
+          EOF
+          cat > "$RUNNER_TEMP/ccache-cxx" << EOF
+          #!/bin/sh
+          export CCACHE_DIR="$RUNNER_TEMP/ccache"
+          export CCACHE_MAXSIZE="4G"
+          export CCACHE_COMPRESS="1"
+          export CCACHE_NOHASHDIR="1"
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          export CCACHE_SLOPPINESS="pch_defines,time_macros,clang_index_store,file_stat_matches,include_file_ctime,include_file_mtime"
+          exec "$CCACHE_BIN" /usr/bin/clang++ "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/ccache-cc" "$RUNNER_TEMP/ccache-cxx"
+
           cmake -S . -B build-ios-app -G Xcode \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_COMPILER_INDEX_STORE_ENABLE=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CC="$RUNNER_TEMP/ccache-cc" \
+            -DCMAKE_XCODE_ATTRIBUTE_CXX="$RUNNER_TEMP/ccache-cxx" \
+            -DCMAKE_XCODE_ATTRIBUTE_LD="/usr/bin/clang" \
+            -DCMAKE_XCODE_ATTRIBUTE_LDPLUSPLUS="/usr/bin/clang++" \
             -DMC3_IOS_TARGET=ios-app
 
       - name: Build iOS app executable
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPRESS: 1
+          CCACHE_NOHASHDIR: 1
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_SLOPPINESS: pch_defines,time_macros,clang_index_store,file_stat_matches,include_file_ctime,include_file_mtime
         run: |
           set -o pipefail
+          ccache --zero-stats
           if ! cmake --build build-ios-app --target MC3iOSApp --config Release 2>&1 | tee build.log | tail -120; then
             echo "=== COMPILER ERRORS ==="
             grep -E "error:|fatal error:" build.log | head -50 || true
             exit 1
           fi
+          ccache --show-stats
 
       - name: Verify built app structure
         run: |

@@ -222,6 +222,23 @@ static BOOL HasValidXbeHeader(NSString* path) {
     NSArray<NSString*>* docPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     _docsDir = docPaths.firstObject ?: tmpDir;
 
+    // Ensure Documents is non-empty on first launch so iOS Files ("On My iPhone -> MC3 Remix")
+    // exposes the app folder immediately (iOS hides completely empty Documents folders).
+    {
+        NSFileManager* fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:[_docsDir stringByAppendingPathComponent:@"save"]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString* readmePath = [_docsDir stringByAppendingPathComponent:@"Place_Xbox_ISO_Here.txt"];
+        if (![fm fileExistsAtPath:readmePath]) {
+            NSString* help =
+                @"Midnight3Metal (MC3 Remix)\n"
+                @"Place your original Xbox .iso / .xiso (or extracted default.xbe + game folders)\n"
+                @"directly inside this folder, then open MC3 Remix and tap PLAY GAME.\n"
+                @"Your Xbox save data is stored separately inside save/E/UDATA/54540079/.\n";
+            [help writeToFile:readmePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+    }
+
     setenv("MC3_SKIP_MC2_MOVIES", "1", 1);
     setenv("MC3_MC2_SAVE_PATH", [[_docsDir stringByAppendingPathComponent:@"mc2_career_progress.dat"] UTF8String], 1);
 
@@ -729,7 +746,8 @@ static BOOL HasValidXbeHeader(NSString* path) {
     uint64_t assetBytes = 0;
     for (NSString* name in topItems) {
         NSString* low = name.lowercaseString;
-        if ([low isEqualToString:@"save"] || [low hasPrefix:@"mc2_career"] || [low hasPrefix:@"."]) continue;
+        if ([low isEqualToString:@"save"] || [low hasPrefix:@"mc2_career"] ||
+            [low hasPrefix:@"."] || [low isEqualToString:@"place_xbox_iso_here.txt"]) continue;
         if ([low hasSuffix:@".iso"] || [low hasSuffix:@".xiso"]) continue;
         NSString* full = [_docsDir stringByAppendingPathComponent:name];
         BOOL isDir = NO;
