@@ -441,6 +441,10 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     UiMode _activeMode;
     BOOL _manualOverride;
     BOOL _useArrowSteering;
+
+    // Single-finger touch-drag on open screen space in Menu/Garage mode -> virtual right stick (360° orbit).
+    UITouch* _camDragTouch;
+    CGPoint _camDragOrigin;
 }
 
 - (UIButton*)makeButtonForSpec:(const ControlSpec&)spec tag:(NSInteger)tag outHasIcon:(BOOL*)outHasIcon {
@@ -1368,8 +1372,65 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     sender.transform = CGAffineTransformIdentity;
 }
 
+- (void)resetGarageCameraDrag {
+    _camDragTouch = nil;
+    input::SetVirtualRightStick(0.0f, 0.0f);
+}
+
+- (void)updateGarageCameraDragWithPoint:(CGPoint)pt {
+    constexpr CGFloat kCamDragRadius = 56.0;
+    constexpr CGFloat kCamDragDeadzone = 4.0;
+    CGFloat dx = pt.x - _camDragOrigin.x;
+    CGFloat dy = pt.y - _camDragOrigin.y;
+    const CGFloat dist = std::hypot(dx, dy);
+    if (dist < kCamDragDeadzone) {
+        input::SetVirtualRightStick(0.0f, 0.0f);
+        return;
+    }
+    if (dist > kCamDragRadius) {
+        const CGFloat s = kCamDragRadius / dist;
+        dx *= s;
+        dy *= s;
+    }
+    const float rx = static_cast<float>(dx / kCamDragRadius);
+    const float ry = static_cast<float>(-dy / kCamDragRadius);
+    input::SetVirtualRightStick(rx, ry);
+}
+
+- (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (!_editMode && _activeMode == UiMode::Menu && !_camDragTouch) {
+        for (UITouch* t in touches) {
+            if ([t.view isKindOfClass:[UIControl class]]) continue;
+            _camDragTouch = t;
+            _camDragOrigin = [t locationInView:self];
+            input::SetVirtualRightStick(0.0f, 0.0f);
+            break;
+        }
+    }
+    [super touchesBegan:touches withEvent:event];
+}
+
+- (void)touchesMoved:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (_camDragTouch && [touches containsObject:_camDragTouch]) {
+        if (_editMode || _activeMode != UiMode::Menu) {
+            [self resetGarageCameraDrag];
+        } else {
+            [self updateGarageCameraDragWithPoint:[_camDragTouch locationInView:self]];
+        }
+    }
+    [super touchesMoved:touches withEvent:event];
+}
+
+- (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (_camDragTouch && [touches containsObject:_camDragTouch]) {
+        [self resetGarageCameraDrag];
+    }
+    [super touchesEnded:touches withEvent:event];
+}
+
 - (void)releaseAllControls {
     [_stickView resetStick];
+    [self resetGarageCameraDrag];
     for (size_t i = 0; i < static_cast<size_t>(VirtualControl::Count); ++i) {
         input::SetVirtualControl(static_cast<VirtualControl>(i), false);
     }
@@ -1390,6 +1451,9 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
 }
 
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
+    if (_camDragTouch && [touches containsObject:_camDragTouch]) {
+        [self resetGarageCameraDrag];
+    }
     [self releaseAllControls];
     [super touchesCancelled:touches withEvent:event];
 }

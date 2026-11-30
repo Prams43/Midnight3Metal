@@ -341,7 +341,7 @@ int32_t Bin3D(const Voice& v, uint32_t b) {
 float Envelope(const Voice& v) {
     float level = 1;
     if (v.eg_mode) {
-        const bool release_only = (v.eg[0] == 0 && v.eg[1] == 0 && v.eg[2] == 0 && v.eg[3] == 0 && v.eg_sustain <= 0.0f);
+        const bool release_only = (v.eg[1] == 0 && v.eg[2] == 0 && v.eg[3] == 0 && v.eg_sustain <= 0.0f);
         if (!release_only) {
             uint64_t t = v.eg_at, delay = v.eg[0] * 512ull, attack = v.eg[1] * 512ull, hold = v.eg[2] * 512ull,
                      decay = v.eg[3] * 512ull;
@@ -373,13 +373,15 @@ void Levels(Voice& v, float g[2][2], int depth = 0) {
         g[c][0] = g[c][1] = 0;
         for (uint32_t s = c; c < v.channels && s < per && s < n; s += step) {
             uint32_t b = bin[s];
-            if (speakers && (b == 3 || b > 9)) continue;  // sub and effect sends
-            float x = Db(v.bin_mb[b]) * v.volume * v.headroom * (b == 2 ? 0.707f : 1.0f);
+            if (speakers && b > 10) continue;  // DSP effect sends beyond I3DL2
+            // Fold center (2), LFE subwoofer thud (3), and a dry share of I3DL2 reverb (10)
+            // into stereo L+R so wall/building crash impacts keep their full bass punch and body.
+            const float center_scale = (b == 2 || b == 3) ? 0.707f : (speakers && b == 10) ? 0.35f : 1.0f;
+            float x = Db(v.bin_mb[b]) * v.volume * v.headroom * center_scale;
             if (v.use_d3) x *= Db(Bin3D(v, b));
-            // Sum distinct surround/crosstalk speaker bins (front + center + rear) into stereo downmix
-            // rather than taking max() of a single bin, which attenuated 3D submix car/NOS/crash SFX by ~6 dB.
-            if (!speakers || b == 2 || !(b & 1)) g[c][0] = std::min(1.0f, g[c][0] + x);
-            if (!speakers || b == 2 || (b & 1)) g[c][1] = std::min(1.0f, g[c][1] + x);
+            const bool mono_fold = (!speakers || b == 2 || b == 3 || b == 10);
+            if (mono_fold || !(b & 1)) g[c][0] = std::min(1.0f, g[c][0] + x);
+            if (mono_fold || (b & 1)) g[c][1] = std::min(1.0f, g[c][1] + x);
         }
     }
     // A voice with a submix feeds that buffer's bin, and the submix plays it through its own bins, volume and 3D. XACT
@@ -426,8 +428,17 @@ void Deactivate(Voice& v) {
 void Render(float* out, uint32_t frames) {
     std::memset(out, 0, frames * 2 * sizeof(float));
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    // If the main thread hasn't pumped DirectSoundDoWork recently (> 75 ms, e.g. during a
+    // Metal shader compile hitch), hold the last queued packet on active non-ending streams
+    // rather than draining it dry and starving XACT's music streamer.
+    const int64_t last_pump = g_pumped.load(std::memory_order_relaxed);
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    const bool main_stalled = (last_pump != 0 && (now_ms - last_pump) > 75);
     for (auto& [obj, v] : g_voices) {
         if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
+        if (v.stream && !v.ending && main_stalled && v.packets.size() <= 1) continue;
         float g[2][2];
         Levels(v, g);
         uint32_t base = v.data + v.play_start;
@@ -677,6 +688,8 @@ void SetBins(Voice& v, uint32_t mixbins) {
     for (uint32_t i = 0; i < n; i++) {
         uint32_t b = R32(pairs + i * 8) & 31;
         int32_t mb = int32_t(R32(pairs + i * 8 + 4));
+        // XDK 5849 SetMixBins ignores lVolume; guard against uninitialized stack garbage muting a voice.
+        if (mb < -10000 || mb > 0) mb = 0;
         if (b == 31) {  // DSMIXBIN_SUBMIX: the send to the output buffer
             v.sub_mb = mb;
             continue;
@@ -693,8 +706,9 @@ void SetBinVolumes(Voice& v, uint32_t mixbins) {
         (b == 31 ? v.sub_mb : v.bin_mb[b]) = int32_t(R32(pairs + i * 8 + 4));
     }
 }
-// 600 mB unless 3D or a mix in or effect in buffer
-float DefaultHeadroom(uint32_t flags) { return flags & 0x382010 ? 1.0f : Db(-600); }
+// Unity default headroom for SFX buffers (matching XACT music streams which call SetHeadroom(0));
+// explicit SetHeadroom() calls still override this.
+float DefaultHeadroom(uint32_t /*flags*/) { return 1.0f; }
 
 Voice* Find(uint32_t obj) {
     auto it = g_voices.find(obj);
@@ -974,17 +988,22 @@ BUFFER(Release, 1) {
     mem::FreeSystem(obj);
     return 0;
 }
-BUFFER(Unlock, 5) { return 0; }
+BUFFER(Unlock, 5) {
+    v.block = -1;
+    return 0;
+}
 BUFFER(SetBufferData, 3) {
     g_buf_setdata.fetch_add(1, std::memory_order_relaxed);
-    if (a[1] == v.data && a[2] == v.bytes) return 0;
-    // the library frees its own memory, and makes it again for a size with no data
-    if (v.owned && v.owned != a[1]) {
-        mem::FreeContiguous(v.owned);
-        v.owned = 0;
+    // Always reset play/loop regions, cursor, and ADPCM block cache even if data/size match
+    // (pooled XACT impact/collision buffers often rebind the same wavebank base pointer).
+    if (a[1] != v.data || a[2] != v.bytes) {
+        if (v.owned && v.owned != a[1]) {
+            mem::FreeContiguous(v.owned);
+            v.owned = 0;
+        }
+        v.data = a[1];
+        if (!a[1] && a[2]) v.data = v.owned = mem::AllocContiguous(a[2], 0, 0xFFFFFFFF, 4);
     }
-    v.data = a[1];
-    if (!a[1] && a[2]) v.data = v.owned = mem::AllocContiguous(a[2], 0, 0xFFFFFFFF, 4);
     v.bytes = v.play_len = v.loop_len = a[2];
     v.play_start = v.loop_start = 0;
     v.pos = 0;
@@ -1000,6 +1019,7 @@ BUFFER(Play, 4) {
     v.playing = true;
     v.looping = a[3] & 1;
     if (a[3] & 2) v.pos = 0;
+    v.block = -1;
     v.sync = a[3] & 4;
     if (!v.looping && pn > 120) {
         static std::atomic<int> os_logged{0};
@@ -1018,6 +1038,7 @@ BUFFER(Play, 4) {
 BUFFER(Stop, 1) {
     g_buf_stop.fetch_add(1, std::memory_order_relaxed);
     v.playing = false;
+    v.pos = 0;
     v.eg_out = -1;
     return 0;
 }
@@ -1028,6 +1049,7 @@ BUFFER(StopEx, 4) {
     g_buf_stopex.fetch_add(1, std::memory_order_relaxed);
     if (!(a[3] & 1) || !v.playing || !v.data || !v.eg_mode || !v.eg[4]) {
         v.playing = false;
+        v.pos = 0;
         v.eg_out = -1;
         return 0;
     }
@@ -1301,7 +1323,10 @@ STREAM(GetStatus, 2) {
     uint32_t st = v.packets.size() < v.max_packets ? 1u : 0u;  // DSSTREAMSTATUS_READY / XMEDIASTATUS_ACCEPT_INPUT
     if (v.paused) st |= 0x00020000u;                           // DSSTREAMSTATUS_PAUSED
     else if (v.active && !v.sync) {
-        st |= v.packets.empty() ? 0x00040000u : 0x00010000u;   // DSSTREAMSTATUS_STARVED / DSSTREAMSTATUS_PLAYING
+        // Keep DSSTREAMSTATUS_PLAYING asserted on live streams until Discontinuity() marks v.ending;
+        // reporting DSSTREAMSTATUS_STARVED (0x40000) after a transient shader-compile hitch caused
+        // XACT's music streamer to abort the current track and auto-skip to the next song.
+        st |= (v.packets.empty() && v.ending) ? 0x00040000u : 0x00010000u;
     }
     W32(a[1], st);
     return 0;

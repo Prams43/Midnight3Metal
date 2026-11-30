@@ -100,6 +100,8 @@ std::string CommonHlslToMslFixes(std::string s) {
     ReplaceAll(s, ", -1.0, 1.0)", ", -1.0f, 1.0f)");
     s = std::regex_replace(s, re_max_zero, "max($1, 0.0f)");
     ReplaceAll(s, "return (b - (b >= 128 ? hi : lo)) / d;", "return (b - select(float3(lo), float3(hi), b >= 128.0f)) / d;");
+    ReplaceAll(s, "outc = sb < 127.5 ? sb / 255 : 0;", "outc = select(float4(0.0f), sb / 255.0f, sb < 127.5f);");
+    ReplaceAll(s, "outc = sb >= 127.5 ? (256 - sb) / 255 : 0;", "outc = select(float4(0.0f), (256.0f - sb) / 255.0f, sb >= 127.5f);");
 
     // Texture sampling methods
     ReplaceAll(s,

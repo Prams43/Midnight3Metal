@@ -134,7 +134,123 @@ vertex float4 clear_vs(uint vid [[vertex_id]], constant float& depth_z [[buffer(
 fragment float4 clear_fs(constant float4& col [[buffer(0)]]) {
     return col;
 }
+
+struct HeadlightBeamData {
+    float4 lp;   // xyz = world position, w = range
+    float4 ld;   // xyz = normalized direction, w = cos(outer_half_angle)
+    float4 col;  // rgb = warm tint, a = strength
+    float4 ext;  // x = cos(inner_half_angle), yzw = 0
+};
+
+struct HeadlightBeamUniforms {
+    float4 m0, m1, m2, m3;  // inverse(view * proj) rows
+    float4 vp;              // viewport x, y, w, h in physical target pixels
+    float4 z;               // min_z, max_z, beam_count, 0
+    HeadlightBeamData beams[4];
+};
+
+fragment float4 headlight_beam_fs(BlitOut in [[stage_in]],
+                                  depth2d<float> depthTex [[texture(0)]],
+                                  constant HeadlightBeamUniforms& u [[buffer(0)]]) {
+    const uint2 px = uint2(in.position.xy);
+    const float d = depthTex.read(px, 0);
+    const float2 ndc = float2((in.position.x - u.vp.x) / max(u.vp.z, 1.0f) * 2.0f - 1.0f,
+                              1.0f - (in.position.y - u.vp.y) / max(u.vp.w, 1.0f) * 2.0f);
+    const float zn = (d - u.z.x) / max(u.z.y - u.z.x, 1e-6f);
+    const float4 w = ndc.x * u.m0 + ndc.y * u.m1 + zn * u.m2 + u.m3;
+    const float3 wp = w.xyz / w.w;
+    float3 nrm = cross(dfdy(wp), dfdx(wp));
+    const float nlen = length(nrm);
+    nrm = (nlen > 1e-9f) ? (nrm / nlen) : float3(0.0f, 1.0f, 0.0f);
+    if (d >= u.z.y - 1e-5f) return float4(0.0f);
+
+    float3 total = float3(0.0f);
+    const int count = int(u.z.z);
+    for (int bi = 0; bi < count && bi < 4; ++bi) {
+        const HeadlightBeamData b = u.beams[bi];
+        const float3 tl = b.lp.xyz - wp;
+        const float3 bn = (dot(nrm, tl) < 0.0f) ? -nrm : nrm;
+        const float dist = length(tl);
+        if (dist > b.lp.w || dist < 0.25f) continue;
+        const float3 L = tl / dist;
+        const float cd = dot(-L, b.ld.xyz);
+        if (cd <= b.ld.w) continue;
+        const float cone = smoothstep(b.ld.w, b.ext.x, cd);
+        const float ndl = clamp(0.22f + 3.0f * max(dot(bn, L), 0.0f), 0.0f, 1.0f);
+        float fall = clamp(1.0f - dist / b.lp.w, 0.0f, 1.0f);
+        fall *= fall;
+        total += b.col.rgb * (b.col.a * cone * fall * ndl);
+    }
+    return float4(total, 0.0f);
+}
 )";
+
+struct HostBeamData {
+    float lp[4];
+    float ld[4];
+    float col[4];
+    float ext[4];
+};
+
+struct HostBeamUniforms {
+    float m[16];
+    float vp[4];
+    float z[4];
+    HostBeamData beams[4];
+};
+
+bool InvertMat4(const float* m, float* out) {
+    float inv[16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] +
+             m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] -
+             m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] +
+             m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] -
+              m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] -
+             m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] +
+             m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] -
+             m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] +
+              m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] +
+             m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] -
+             m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] +
+              m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] -
+              m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] -
+             m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] +
+             m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] -
+              m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] +
+              m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    const float det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (!std::isfinite(det) || std::fabs(det) < 1e-20f) return false;
+    for (int i = 0; i < 16; ++i) out[i] = inv[i] / det;
+    return true;
+}
+
+MTLStencilOperation ToMetalStencilOp(uint32_t nv_op) {
+    switch (nv_op) {
+    case 0:      return MTLStencilOperationZero;
+    case 0x1E01: return MTLStencilOperationReplace;
+    case 0x1E02: return MTLStencilOperationIncrementClamp;
+    case 0x1E03: return MTLStencilOperationDecrementClamp;
+    case 0x150A: return MTLStencilOperationInvert;
+    case 0x8507: return MTLStencilOperationIncrementWrap;
+    case 0x8508: return MTLStencilOperationDecrementWrap;
+    default:     return MTLStencilOperationKeep;
+    }
+}
 
 MTLBlendFactor ToMetalBlend(uint32_t nv_blend, bool is_alpha) {
     // Xbox NV2A uses OpenGL blend factor enums (not D3DBLEND 1..10).
@@ -295,6 +411,7 @@ public:
         id<MTLFunction> blitFsOpaque = [blitLib newFunctionWithName:@"blit_fs_opaque"];
         id<MTLFunction> blitFsRgba = [blitLib newFunctionWithName:@"blit_fs_rgba"];
         id<MTLFunction> speedBlurFs = [blitLib newFunctionWithName:@"speed_blur_fs"];
+        id<MTLFunction> headlightBeamFs = [blitLib newFunctionWithName:@"headlight_beam_fs"];
         clear_vs_ = [blitLib newFunctionWithName:@"clear_vs"];
         clear_fs_ = [blitLib newFunctionWithName:@"clear_fs"];
         if (blitVs && blitFsOpaque && blitFsRgba) {
@@ -305,9 +422,28 @@ public:
             blit_present_pso_ = [device_ newRenderPipelineStateWithDescriptor:bd error:&err];
             bd.fragmentFunction = blitFsRgba;
             blit_copy_pso_ = [device_ newRenderPipelineStateWithDescriptor:bd error:&err];
+            if (headlightBeamFs) {
+                MTLRenderPipelineDescriptor* hd = [[MTLRenderPipelineDescriptor alloc] init];
+                hd.vertexFunction = blitVs;
+                hd.fragmentFunction = headlightBeamFs;
+                hd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                hd.colorAttachments[0].blendingEnabled = YES;
+                hd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+                hd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+                // Multiplicative light accumulation: dst = dst + dst * light (preserves road texture & shadows).
+                hd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
+                hd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+                hd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+                hd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+                headlight_beam_pso_ = [device_ newRenderPipelineStateWithDescriptor:hd error:&err];
+                if (!headlight_beam_pso_ && err) {
+                    LOGE("metal: headlight_beam_pso failed: %s", [[err localizedDescription] UTF8String]);
+                }
+            }
             if (speedBlurFs) {
                 bd.fragmentFunction = speedBlurFs;
-                bd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+                bd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+                bd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
                 bd.colorAttachments[0].blendingEnabled = YES;
                 bd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
                 bd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
@@ -376,11 +512,12 @@ public:
         return Format((s.format >> 8) & 0xFF).depth;
     }
 
-    void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t) override {
+    void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) override {
         const uint32_t mask = (flags & kClearTarget) >> 4;  // bit 0=R, 1=G, 2=B, 3=A
         const bool clear_c = (mask != 0) && !IsDepthSurface(s.rt);
         const bool clear_z = (flags & kClearZ) != 0;
-        if (!clear_c && !clear_z) return;
+        const bool clear_s = (flags & kClearStencil) != 0;
+        if (!clear_c && !clear_z && !clear_s) return;
         @autoreleasepool {
             const uint32_t rt_va = s.rt.header ? mem::VirtualFromPhysical(s.rt.data) : 0u;
             const uint32_t zs_va = s.zs.header ? mem::VirtualFromPhysical(s.zs.data) : rt_va;
@@ -476,7 +613,12 @@ public:
                                 pass.depthAttachment.loadAction = dt.pending_clear ? MTLLoadActionClear : MTLLoadActionLoad;
                                 pass.depthAttachment.clearDepth = dt.clear_depth;
                                 pass.depthAttachment.storeAction = MTLStoreActionStore;
+                                pass.stencilAttachment.texture = dt.tex;
+                                pass.stencilAttachment.loadAction = dt.pending_stencil_clear ? MTLLoadActionClear : MTLLoadActionLoad;
+                                pass.stencilAttachment.clearStencil = dt.clear_stencil;
+                                pass.stencilAttachment.storeAction = MTLStoreActionStore;
                                 dt.pending_clear = false;
+                                dt.pending_stencil_clear = false;
                             }
                             id<MTLRenderCommandEncoder> enc = [cmd_buf_ renderCommandEncoderWithDescriptor:pass];
                             if (enc) {
@@ -502,6 +644,13 @@ public:
                 }
             }
 
+            if (clear_s) {
+                auto& dt = EnsureDepthTarget(zs_va, w, h);
+                dt.clear_stencil = stencil & 0xFFu;
+                dt.pending_stencil_clear = true;
+                if (encoder_ && active_depth_tex_ == dt.tex) EndEncoder();
+            }
+
             if (clear_z && !handled_z) {
                 auto& dt = EnsureDepthTarget(zs_va, w, h);
                 if (full_rect) {
@@ -523,7 +672,12 @@ public:
                             pass.depthAttachment.loadAction = dt.pending_clear ? MTLLoadActionClear : MTLLoadActionLoad;
                             pass.depthAttachment.clearDepth = dt.clear_depth;
                             pass.depthAttachment.storeAction = MTLStoreActionStore;
+                            pass.stencilAttachment.texture = dt.tex;
+                            pass.stencilAttachment.loadAction = dt.pending_stencil_clear ? MTLLoadActionClear : MTLLoadActionLoad;
+                            pass.stencilAttachment.clearStencil = dt.clear_stencil;
+                            pass.stencilAttachment.storeAction = MTLStoreActionStore;
                             dt.pending_clear = false;
+                            dt.pending_stencil_clear = false;
                             id<MTLRenderCommandEncoder> enc = [cmd_buf_ renderCommandEncoderWithDescriptor:pass];
                             if (enc) {
                                 [enc setRenderPipelineState:pso];
@@ -548,8 +702,6 @@ public:
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         if (!pipeline_ || !layer_) return;
         if (IsDepthSurface(s.rt)) return;
-        const uint32_t blend_op = s.simple[kMBlendOp / 4];
-        if (s.simple[kMBlendEnable / 4] && (blend_op == 0xF005 || blend_op == 0xF006)) return;
         DrawImpl(s, prim, start, count, indices);
     }
 
@@ -801,9 +953,14 @@ public:
         const uint16_t supplied_regs = active_mask | (1u << 0);
         const bool is_prog_vs = (s.vs_handle & 1) && s.vs && !s.vs->program.empty();
         const FixedKey fk = is_prog_vs ? FixedKey{} : MakeFixedKey(s);
+        const uint32_t signed_op = (blend_on && (blend_op == 0xF005u || blend_op == 0xF006u) &&
+                                    src_b == 1u && dst_b == 1u) ? blend_op : 0u;
+        const uint32_t eff_blend_op = signed_op ? (signed_op == 0xF006u ? 0x8006u : 0x800Bu) : blend_op;
         uint64_t vs_hash = 0, ps_hash = 0;
         id<MTLFunction> active_vs = nil;
         id<MTLFunction> active_fs = nil;
+        PixelKey pk = MakePixelKey(s, tex_info);
+        if (signed_op) pk.signed_half = 1;
 
         {
             if (is_prog_vs) {
@@ -823,7 +980,6 @@ public:
                 active_vs = GetOrCompileFunction(vs_hash, vs_msl, @"vs_main", vs_cache_);
             }
 
-            PixelKey pk = MakePixelKey(s, tex_info);
             ps_hash = Hash(&pk, sizeof(pk));
             if (auto it = fs_cache_.find(ps_hash); it != fs_cache_.end()) {
                 active_fs = it->second;
@@ -914,6 +1070,32 @@ public:
             if (mm.active && mm.hidden) return;
         }
 
+        const bool z_en = s.rs[kRsZEnable] != 0;
+        const bool z_wr = s.simple[kMZWriteEnable / 4] != 0;
+        const uint32_t z_fn = s.simple[kMZFunc / 4];
+
+        // Track main 3D scene target & inject real-time car headlight beams right after opaque
+        // geometry (before blended decals/smoke/glass/HUD), matching d3d12.cpp ShadowBeforeDraw.
+        if (!a.pretransformed && target_w == guest_width_ && target_h == guest_height_) {
+            const bool tests = z_en && (z_wr || (z_fn != 0x207u && z_fn != 8u));
+            if (z_en && z_wr) {
+                scene_rt_va_ = rt_va;
+                scene_zs_va_ = zs_va;
+                scene_w_ = target_w;
+                scene_h_ = target_h;
+                scene_viewport_ = s.viewport;
+                std::memcpy(scene_view_, s.transforms[2].data(), sizeof(scene_view_));
+                std::memcpy(scene_proj_, s.transforms[3].data(), sizeof(scene_proj_));
+                if (s.host[0] >= 1.0f) {
+                    scene_host_ = s.host;
+                    scene_has_cars_ = true;
+                }
+            } else if (beam_done_frame_ != frame_id_ && scene_has_cars_ && scene_rt_va_ == rt_va &&
+                       (!tests || blend_on)) {
+                ApplyHeadlightBeams();
+            }
+        }
+
         if (!EnsureEncoderFor(rt_va, zs_va, target_w, target_h)) return;
         if (active_ct_) active_ct_->drawn = true;
         last_rt_va_ = rt_va;
@@ -961,13 +1143,18 @@ public:
             : MTLColorWriteMaskAll;
         const uint16_t vd_regs = direct_packed_vb ? a.regs : 0xFFFFu;
         id<MTLRenderPipelineState> pso = GetPipeline(vs_hash, ps_hash, active_vs, active_fs,
-                                                     blend_on, src_b, dst_b, blend_op, write_mask, vd_regs);
+                                                     blend_on, src_b, dst_b, eff_blend_op, write_mask, vd_regs);
         if (!pso) return;
 
-        const bool z_en = s.rs[kRsZEnable] != 0;
-        const bool z_wr = s.simple[kMZWriteEnable / 4] != 0;
-        const uint32_t z_fn = s.simple[kMZFunc / 4];
-        id<MTLDepthStencilState> dss = GetDepthStencil(z_en, z_wr, z_fn);
+        const bool st_en = s.rs[kRsStencilEnable] != 0;
+        id<MTLDepthStencilState> dss = GetDepthStencil(
+            z_en, z_wr, z_fn, st_en,
+            st_en ? s.simple[kMStencilFunc / 4] : 0u,
+            st_en ? (s.simple[kMStencilMask / 4] & 0xFFu) : 0xFFu,
+            st_en ? (s.simple[kMStencilWriteMask / 4] & 0xFFu) : 0xFFu,
+            st_en ? s.rs[kRsStencilFail] : 0u,
+            st_en ? s.simple[kMStencilZFail / 4] : 0u,
+            st_en ? s.simple[kMStencilPass / 4] : 0u);
 
         id<MTLBuffer> vb = nil;
         NSUInteger vb_off = 0;
@@ -980,6 +1167,14 @@ public:
         if (dss && dss != bound_dss_) {
             [encoder_ setDepthStencilState:dss];
             bound_dss_ = dss;
+        }
+        if (st_en) {
+            const uint32_t sref = s.simple[kMStencilRef / 4] & 0xFFu;
+            if (!bound_stencil_ref_valid_ || bound_stencil_ref_ != sref) {
+                [encoder_ setStencilReferenceValue:sref];
+                bound_stencil_ref_ = sref;
+                bound_stencil_ref_valid_ = true;
+            }
         }
 
         // Apply NV2A backface culling and polygon offset (depth bias) to eliminate road/decal
@@ -1091,6 +1286,10 @@ public:
         }
 
         const MTLPrimitiveType mtl_prim = ToMetalPrimitive(a.topology, a.strip);
+        id<MTLBuffer> draw_ib = nil;
+        NSUInteger draw_ib_off = 0;
+        MTLIndexType draw_idx_type = MTLIndexTypeUInt32;
+        bool draw_indexed = false;
         if (a.index_count > 0 && !a.indices.empty()) {
             const uint32_t* idx_ptr = a.indices.data();
             if (a.base_vertex != 0) {
@@ -1101,14 +1300,9 @@ public:
                 }
                 idx_ptr = scratch_idx32_.data();
             }
-            id<MTLBuffer> ib = nil;
-            NSUInteger ib_off = 0;
-            if (AllocateRing(idx_ptr, size_t(a.index_count) * sizeof(uint32_t), 16, ib, ib_off)) {
-                [encoder_ drawIndexedPrimitives:mtl_prim
-                                     indexCount:a.index_count
-                                      indexType:MTLIndexTypeUInt32
-                                    indexBuffer:ib
-                              indexBufferOffset:ib_off];
+            if (AllocateRing(idx_ptr, size_t(a.index_count) * sizeof(uint32_t), 16, draw_ib, draw_ib_off)) {
+                draw_indexed = true;
+                draw_idx_type = MTLIndexTypeUInt32;
             }
         } else if (a.index_count > 0 && a.index_src) {
             if (a.index16) {
@@ -1122,14 +1316,9 @@ public:
                     }
                     idx_ptr = scratch_idx16_.data();
                 }
-                id<MTLBuffer> ib = nil;
-                NSUInteger ib_off = 0;
-                if (AllocateRing(idx_ptr, size_t(a.index_count) * sizeof(uint16_t), 16, ib, ib_off)) {
-                    [encoder_ drawIndexedPrimitives:mtl_prim
-                                         indexCount:a.index_count
-                                          indexType:MTLIndexTypeUInt16
-                                        indexBuffer:ib
-                                  indexBufferOffset:ib_off];
+                if (AllocateRing(idx_ptr, size_t(a.index_count) * sizeof(uint16_t), 16, draw_ib, draw_ib_off)) {
+                    draw_indexed = true;
+                    draw_idx_type = MTLIndexTypeUInt16;
                 }
             } else {
                 const auto* src32 = static_cast<const uint32_t*>(a.index_src);
@@ -1142,18 +1331,49 @@ public:
                     }
                     idx_ptr = scratch_idx32_.data();
                 }
-                id<MTLBuffer> ib = nil;
-                NSUInteger ib_off = 0;
-                if (AllocateRing(idx_ptr, size_t(a.index_count) * sizeof(uint32_t), 16, ib, ib_off)) {
-                    [encoder_ drawIndexedPrimitives:mtl_prim
-                                         indexCount:a.index_count
-                                          indexType:MTLIndexTypeUInt32
-                                        indexBuffer:ib
-                                  indexBufferOffset:ib_off];
+                if (AllocateRing(idx_ptr, size_t(a.index_count) * sizeof(uint32_t), 16, draw_ib, draw_ib_off)) {
+                    draw_indexed = true;
+                    draw_idx_type = MTLIndexTypeUInt32;
                 }
             }
-        } else if (a.draw_count > 0) {
-            [encoder_ drawPrimitives:mtl_prim vertexStart:0 vertexCount:a.draw_count];
+        }
+        auto emit_draw = [&]() {
+            if (draw_indexed) {
+                [encoder_ drawIndexedPrimitives:mtl_prim
+                                     indexCount:a.index_count
+                                      indexType:draw_idx_type
+                                    indexBuffer:draw_ib
+                              indexBufferOffset:draw_ib_off];
+            } else if (a.draw_count > 0) {
+                [encoder_ drawPrimitives:mtl_prim vertexStart:0 vertexCount:a.draw_count];
+            }
+        };
+        emit_draw();
+
+        // Two-pass signed blend (NV2A ADD_SIGNED 0xF006 / REVSUBTRACT_SIGNED 0xF005):
+        // Pass 1 handled non-negative signed bytes [0..127]; Pass 2 handles negative bytes [128..255]
+        // with the opposite blend equation (used by MC3's 320x240 car light volume alpha stencil).
+        if (signed_op && use_translated) {
+            pk.signed_half = 2;
+            const uint64_t ps_hash2 = Hash(&pk, sizeof(pk));
+            id<MTLFunction> fs2 = nil;
+            if (auto it = fs_cache_.find(ps_hash2); it != fs_cache_.end()) {
+                fs2 = it->second;
+            } else {
+                std::string ps_hlsl2 = PixelHlsl(pk);
+                std::string ps_msl2 = TranslatePixelHlslToMsl(ps_hlsl2, pk);
+                fs2 = GetOrCompileFunction(ps_hash2, ps_msl2, @"fs_main", fs_cache_);
+            }
+            if (fs2) {
+                const uint32_t eff_op2 = (signed_op == 0xF006u) ? 0x800Bu : 0x8006u;
+                id<MTLRenderPipelineState> pso2 = GetPipeline(vs_hash, ps_hash2, active_vs, fs2,
+                                                              true, src_b, dst_b, eff_op2, write_mask, vd_regs);
+                if (pso2) {
+                    [encoder_ setRenderPipelineState:pso2];
+                    bound_pso_ = pso2;
+                    emit_draw();
+                }
+            }
         }
     }
 
@@ -1216,8 +1436,12 @@ public:
     void Present(const Surface& front) override {
         if (!layer_ || !queue_) return;
         @autoreleasepool {
-            EndEncoder();
             const uint32_t front_va = front.data ? mem::VirtualFromPhysical(front.data) : 0u;
+            if (beam_done_frame_ != frame_id_ && scene_has_cars_ && scene_rt_va_ != 0 &&
+                (scene_rt_va_ == front_va || scene_rt_va_ == last_rt_va_)) {
+                ApplyHeadlightBeams();
+            }
+            EndEncoder();
             id<MTLTexture> src_tex = nil;
             if (auto it = color_rts_.find(front_va); it != color_rts_.end() && it->second.tex && it->second.drawn) {
                 if (it->second.pending_clear) FlushColorClear(it->second);
@@ -1252,6 +1476,8 @@ public:
                 cmd_buf_ = nil;
             }
             ++frame_id_;
+            scene_rt_va_ = 0;
+            scene_has_cars_ = false;
             g_presented_frames.fetch_add(1, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lk(g_minimap_lock);
@@ -1549,7 +1775,8 @@ private:
             desc.vertexDescriptor = GetVertexDescriptor(vd_regs);
             desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
             desc.colorAttachments[0].writeMask = write_mask;
-            desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            desc.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
             if (blend) {
                 const MTLBlendOperation op = ToMetalBlendOp(blend_op);
                 desc.colorAttachments[0].blendingEnabled = YES;
@@ -1586,7 +1813,10 @@ private:
         if (mask & 4u) wm |= MTLColorWriteMaskBlue;
         if (mask & 8u) wm |= MTLColorWriteMaskAlpha;
         desc.colorAttachments[0].writeMask = wm;
-        if (with_depth) desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        if (with_depth) {
+            desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            desc.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+        }
         NSError* err = nil;
         id<MTLRenderPipelineState> pso = [device_ newRenderPipelineStateWithDescriptor:desc error:&err];
         if (!pso) {
@@ -1597,14 +1827,33 @@ private:
         return pso;
     }
 
-    id<MTLDepthStencilState> GetDepthStencil(bool z_en, bool z_wr, uint32_t z_fn) {
-        const uint32_t key = (uint32_t(z_en) << 17) | (uint32_t(z_wr) << 16) | (z_fn & 0xFFFF);
+    id<MTLDepthStencilState> GetDepthStencil(bool z_en, bool z_wr, uint32_t z_fn,
+                                             bool st_en = false, uint32_t st_fn = 0,
+                                             uint32_t st_rmask = 0xFFu, uint32_t st_wmask = 0xFFu,
+                                             uint32_t st_fail = 0, uint32_t st_zfail = 0, uint32_t st_pass = 0) {
+        uint64_t key = (uint64_t(z_en) << 0) | (uint64_t(z_wr) << 1) | (uint64_t(st_en) << 2) |
+                       (uint64_t(z_fn & 0x3FFu) << 3);
+        if (st_en) {
+            const uint32_t st_words[6] = {st_fn, st_rmask & 0xFFu, st_wmask & 0xFFu, st_fail, st_zfail, st_pass};
+            key = Hash(st_words, sizeof(st_words), key ^ 0x5354454E00000000ull);
+        }
         if (auto it = dss_cache_.find(key); it != dss_cache_.end()) return it->second;
 
         @autoreleasepool {
             MTLDepthStencilDescriptor* desc = [[MTLDepthStencilDescriptor alloc] init];
             desc.depthCompareFunction = z_en ? ToMetalCompare(z_fn) : MTLCompareFunctionAlways;
             desc.depthWriteEnabled = (z_en && z_wr) ? YES : NO;
+            if (st_en) {
+                MTLStencilDescriptor* sd = [[MTLStencilDescriptor alloc] init];
+                sd.stencilCompareFunction = ToMetalCompare(st_fn);
+                sd.stencilFailureOperation = ToMetalStencilOp(st_fail);
+                sd.depthFailureOperation = ToMetalStencilOp(st_zfail);
+                sd.depthStencilPassOperation = ToMetalStencilOp(st_pass);
+                sd.readMask = st_rmask & 0xFFu;
+                sd.writeMask = st_wmask & 0xFFu;
+                desc.frontFaceStencil = sd;
+                desc.backFaceStencil = sd;
+            }
             id<MTLDepthStencilState> dss = [device_ newDepthStencilStateWithDescriptor:desc];
             dss_cache_[key] = dss;
             return dss;
@@ -1711,6 +1960,8 @@ private:
         uint32_t phys_w = 0, phys_h = 0;
         bool pending_clear = true;
         double clear_depth = 1.0;
+        bool pending_stencil_clear = true;
+        uint32_t clear_stencil = 0;
     };
 
     void PhysicalTargetSize(uint32_t w, uint32_t h, uint32_t& pw, uint32_t& ph) const {
@@ -1757,12 +2008,12 @@ private:
         const uint64_t key = (uint64_t(zs_va) << 32) | (uint64_t(w & 0xFFFFu) << 16) | uint64_t(h & 0xFFFFu);
         auto& dt = depth_rts_[key];
         if (!dt.tex || dt.w != w || dt.h != h || dt.phys_w != pw || dt.phys_h != ph) {
-            MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+            MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                           width:pw
                                                                                          height:ph
                                                                                       mipmapped:NO];
             dd.storageMode = MTLStorageModePrivate;
-            dd.usage = MTLTextureUsageRenderTarget;
+            dd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             dt.tex = [device_ newTextureWithDescriptor:dd];
             dt.w = w;
             dt.h = h;
@@ -1770,8 +2021,160 @@ private:
             dt.phys_h = ph;
             dt.pending_clear = true;
             dt.clear_depth = 1.0;
+            dt.pending_stencil_clear = true;
+            dt.clear_stencil = 0;
         }
         return dt;
+    }
+
+    void ApplyHeadlightBeams() {
+        beam_done_frame_ = frame_id_;
+        if (!headlight_beam_pso_ || !scene_has_cars_ || !scene_rt_va_) return;
+        const size_t total_cars = std::isfinite(scene_host_[0]) && scene_host_[0] > 0.0f
+            ? std::min<size_t>(size_t(scene_host_[0]), State::kHostCars)
+            : 0u;
+        if (!total_cars) return;
+
+        auto ct_it = color_rts_.find(scene_rt_va_);
+        if (ct_it == color_rts_.end() || !ct_it->second.tex) return;
+        const uint64_t dt_key = (uint64_t(scene_zs_va_) << 32) |
+                                (uint64_t(scene_w_ & 0xFFFFu) << 16) | uint64_t(scene_h_ & 0xFFFFu);
+        auto dt_it = depth_rts_.find(dt_key);
+        if (dt_it == depth_rts_.end() || !dt_it->second.tex) return;
+        ColorTarget& ct = ct_it->second;
+        DepthTarget& dt = dt_it->second;
+        if (dt.phys_w != ct.phys_w || dt.phys_h != ct.phys_h) return;
+
+        float vp[16], inv_vp[16];
+        MulMat4(scene_view_, scene_proj_, vp);
+        if (!InvertMat4(vp, inv_vp)) return;
+
+        float eye[3];
+        for (int j = 0; j < 3; ++j) {
+            eye[j] = -(scene_view_[12] * scene_view_[j * 4] +
+                       scene_view_[13] * scene_view_[j * 4 + 1] +
+                       scene_view_[14] * scene_view_[j * 4 + 2]);
+        }
+
+        struct Candidate {
+            float d2;
+            const float* m;
+        };
+        std::vector<Candidate> cands;
+        cands.reserve(total_cars);
+        constexpr float kMaxDist = 56.0f;
+        for (size_t i = 0; i < total_cars; ++i) {
+            const float* m = scene_host_.data() + 4 + i * State::kHostCarStride;
+            const float dx = m[9] - eye[0], dy = m[10] - eye[1], dz = m[11] - eye[2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (!std::isfinite(d2) || d2 > kMaxDist * kMaxDist) continue;
+            // Reject upside-down / non-car degenerate matrices.
+            const float up_len = std::sqrt(m[3] * m[3] + m[4] * m[4] + m[5] * m[5]);
+            if (up_len < 1e-4f || (m[4] / up_len) < 0.5f) continue;
+            cands.push_back({d2, m});
+        }
+        if (cands.empty()) return;
+        std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) { return a.d2 < b.d2; });
+
+        std::vector<const float*> chosen;
+        chosen.reserve(4);
+        for (const auto& c : cands) {
+            bool dup = false;
+            for (const float* prev : chosen) {
+                const float dx = c.m[9] - prev[9], dy = c.m[10] - prev[10], dz = c.m[11] - prev[11];
+                if (dx * dx + dy * dy + dz * dz < 2.2f * 2.2f) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                chosen.push_back(c.m);
+                if (chosen.size() >= 4) break;
+            }
+        }
+        if (chosen.empty()) return;
+
+        HostBeamUniforms u{};
+        std::memcpy(u.m, inv_vp, sizeof(inv_vp));
+        const float sc_x = float(ct.phys_w) / float(std::max(ct.w, 1u));
+        const float sc_y = float(ct.phys_h) / float(std::max(ct.h, 1u));
+        const float vx = float(scene_viewport_.x) * sc_x;
+        const float vy = float(scene_viewport_.y) * sc_y;
+        const float vw = float(scene_viewport_.w ? scene_viewport_.w : ct.w) * sc_x;
+        const float vh = float(scene_viewport_.h ? scene_viewport_.h : ct.h) * sc_y;
+        u.vp[0] = vx;
+        u.vp[1] = vy;
+        u.vp[2] = vw;
+        u.vp[3] = vh;
+        u.z[0] = scene_viewport_.min_z;
+        u.z[1] = scene_viewport_.max_z;
+        u.z[2] = float(chosen.size());
+        u.z[3] = 0.0f;
+
+        constexpr float kPi = 3.14159265f;
+        constexpr float kPitchRad = -10.0f * kPi / 180.0f;
+        constexpr float kHalfFovRad = 44.0f * kPi / 180.0f;
+        const float cos_outer = std::cos(kHalfFovRad);
+        const float cos_inner = std::cos(kHalfFovRad * 0.45f);
+        const float cos_p = std::cos(kPitchRad);
+        const float sin_p = std::sin(kPitchRad);
+
+        auto norm3 = [](float v[3]) {
+            const float n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if (n > 1e-5f) { v[0] /= n; v[1] /= n; v[2] /= n; }
+        };
+
+        for (size_t i = 0; i < chosen.size(); ++i) {
+            const float* m = chosen[i];
+            float up_c[3] = {m[3], m[4], m[5]};
+            float fwd[3] = {-m[6], -m[7], -m[8]};
+            norm3(up_c);
+            norm3(fwd);
+            float dir[3] = {
+                fwd[0] * cos_p + up_c[0] * sin_p,
+                fwd[1] * cos_p + up_c[1] * sin_p,
+                fwd[2] * cos_p + up_c[2] * sin_p
+            };
+            norm3(dir);
+
+            float pos[3];
+            if (m[15] >= 0.5f) {
+                const float* anc = m + 12;
+                for (int j = 0; j < 3; ++j) {
+                    pos[j] = m[9 + j] + anc[0] * m[j] + anc[1] * m[3 + j] + anc[2] * m[6 + j];
+                }
+            } else {
+                for (int j = 0; j < 3; ++j) {
+                    pos[j] = m[9 + j] + fwd[j] * 2.35f + up_c[j] * 0.70f;
+                }
+            }
+
+            HostBeamData& bd = u.beams[i];
+            bd.lp[0] = pos[0]; bd.lp[1] = pos[1]; bd.lp[2] = pos[2]; bd.lp[3] = (i == 0) ? 36.0f : 28.0f;
+            bd.ld[0] = dir[0]; bd.ld[1] = dir[1]; bd.ld[2] = dir[2]; bd.ld[3] = cos_outer;
+            // Warm halogen/xenon headlight glow; player car slightly brighter and longer reach.
+            bd.col[0] = 1.00f; bd.col[1] = 0.89f; bd.col[2] = 0.70f; bd.col[3] = (i == 0) ? 2.15f : 1.55f;
+            bd.ext[0] = cos_inner; bd.ext[1] = 0.0f; bd.ext[2] = 0.0f; bd.ext[3] = 0.0f;
+        }
+
+        // End current pass so dt.tex is cleanly flushed before shader read, then blend beams onto ct.tex.
+        EndEncoder();
+        if (!EnsureCommandBuffer()) return;
+        @autoreleasepool {
+            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = ct.tex;
+            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cmd_buf_ renderCommandEncoderWithDescriptor:pass];
+            if (enc) {
+                [enc setRenderPipelineState:headlight_beam_pso_];
+                [enc setFragmentTexture:dt.tex atIndex:0];
+                [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc endEncoding];
+            }
+        }
+        ct.drawn = true;
     }
 
     void ResetEncoderState() {
@@ -1790,6 +2193,7 @@ private:
         bound_vsc_valid_ = false;
         bound_cull_valid_ = false;
         bound_bias_valid_ = false;
+        bound_stencil_ref_valid_ = false;
     }
 
     bool AllocateRing(const void* data, size_t bytes, size_t align, __strong id<MTLBuffer>& out_buf, NSUInteger& out_off) {
@@ -2094,7 +2498,7 @@ private:
         auto& dt = EnsureDepthTarget(zs_va, w, h);
         if (!ct.tex || !dt.tex) return false;
         if (encoder_ && active_color_tex_ == ct.tex && active_depth_tex_ == dt.tex &&
-            !ct.pending_clear && !dt.pending_clear) {
+            !ct.pending_clear && !dt.pending_clear && !dt.pending_stencil_clear) {
             active_ct_ = &ct;
             return true;
         }
@@ -2110,6 +2514,10 @@ private:
             pass.depthAttachment.loadAction = dt.pending_clear ? MTLLoadActionClear : MTLLoadActionLoad;
             pass.depthAttachment.clearDepth = dt.clear_depth;
             pass.depthAttachment.storeAction = MTLStoreActionStore;
+            pass.stencilAttachment.texture = dt.tex;
+            pass.stencilAttachment.loadAction = dt.pending_stencil_clear ? MTLLoadActionClear : MTLLoadActionLoad;
+            pass.stencilAttachment.clearStencil = dt.clear_stencil;
+            pass.stencilAttachment.storeAction = MTLStoreActionStore;
             encoder_ = [cmd_buf_ renderCommandEncoderWithDescriptor:pass];
         }
         if (!encoder_) return false;
@@ -2119,6 +2527,7 @@ private:
         ct.drawn_epoch = DirtyEpoch(rt_va);
         ct.pending_clear = false;
         dt.pending_clear = false;
+        dt.pending_stencil_clear = false;
         ResetEncoderState();
         if (vsc_dummy_buf_) {
             [encoder_ setVertexBuffer:vsc_dummy_buf_ offset:0 atIndex:16];
@@ -2146,6 +2555,7 @@ private:
     id<MTLRenderPipelineState> blit_present_pso_ = nil;
     id<MTLRenderPipelineState> blit_copy_pso_ = nil;
     id<MTLRenderPipelineState> speed_blur_pso_ = nil;
+    id<MTLRenderPipelineState> headlight_beam_pso_ = nil;
     id<MTLFunction> clear_vs_ = nil;
     id<MTLFunction> clear_fs_ = nil;
     std::unordered_map<uint32_t, id<MTLRenderPipelineState>> clear_pso_cache_;
@@ -2161,7 +2571,7 @@ private:
     std::unordered_map<uint64_t, id<MTLFunction>> vs_cache_;
     std::unordered_map<uint64_t, id<MTLFunction>> fs_cache_;
     std::unordered_set<uint64_t> failed_shaders_;
-    std::unordered_map<uint32_t, id<MTLDepthStencilState>> dss_cache_;
+    std::unordered_map<uint64_t, id<MTLDepthStencilState>> dss_cache_;
     std::unordered_map<uint64_t, CachedTex> tex_cache_;
 
     dispatch_semaphore_t frame_sem_ = nil;
@@ -2198,6 +2608,19 @@ private:
     float bound_depth_bias_ = 0.0f;
     float bound_depth_slope_ = 0.0f;
     bool bound_bias_valid_ = false;
+    uint32_t bound_stencil_ref_ = 0;
+    bool bound_stencil_ref_valid_ = false;
+
+    // Main 3D scene tracking for real-time car headlight beams
+    uint32_t scene_rt_va_ = 0;
+    uint32_t scene_zs_va_ = 0;
+    uint32_t scene_w_ = 0, scene_h_ = 0;
+    Viewport scene_viewport_{};
+    float scene_view_[16] = {};
+    float scene_proj_[16] = {};
+    std::array<float, 4 + State::kHostCars * State::kHostCarStride> scene_host_{};
+    bool scene_has_cars_ = false;
+    uint64_t beam_done_frame_ = 0;
 
     id<MTLCommandBuffer> cmd_buf_ = nil;
     id<MTLRenderCommandEncoder> encoder_ = nil;

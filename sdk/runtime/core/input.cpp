@@ -37,6 +37,8 @@ std::atomic<bool> g_virtual_keys[SDL_SCANCODE_COUNT] = {};
 std::atomic<bool> g_virtual_controls[static_cast<size_t>(VirtualControl::Count)] = {};
 std::atomic<int16_t> g_virtual_lx{0};
 std::atomic<int16_t> g_virtual_ly{0};
+std::atomic<int16_t> g_virtual_rx{0};
+std::atomic<int16_t> g_virtual_ry{0};
 std::atomic<uint8_t> g_ui_mode{static_cast<uint8_t>(UiMode::Menu)};
 
 void AddPad(SDL_JoystickID id) {
@@ -107,6 +109,8 @@ void MergeVirtualControls(Pad& p) {
     const bool steer_left = down(SDL_SCANCODE_A) || VirtualControlDown(VirtualControl::SteerLeft);
     const int16_t stick_x = g_virtual_lx.load(std::memory_order_relaxed);
     const int16_t stick_y = g_virtual_ly.load(std::memory_order_relaxed);
+    const int16_t rstick_x = g_virtual_rx.load(std::memory_order_relaxed);
+    const int16_t rstick_y = g_virtual_ry.load(std::memory_order_relaxed);
     // Virtual input is exposed only on port 0.
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     // On iOS there is no keyboard fallback, so keep port 0 permanently connected
@@ -116,7 +120,8 @@ void MergeVirtualControls(Pad& p) {
 #endif
     const bool active = dpad_up || dpad_down || dpad_left || dpad_right || confirm || back || start || face_a || face_b ||
                         face_x || face_y || shoulder_l || shoulder_r || trigger_l || trigger_r || thumb_l ||
-                        accelerate || brake || steer_left || steer_right || stick_x != 0 || stick_y != 0;
+                        accelerate || brake || steer_left || steer_right ||
+                        stick_x != 0 || stick_y != 0 || rstick_x != 0 || rstick_y != 0;
     if (!active) return; // A touch press makes the synthesized controller available for this poll.
     p.connected = true;
     p.buttons |= uint16_t(dpad_up) << 0;
@@ -142,6 +147,9 @@ void MergeVirtualControls(Pad& p) {
     else if (steer_right != steer_left) p.lx = steer_right ? 32767 : -32768;
     if (stick_y != 0) p.ly = stick_y;
     else if (accelerate != brake) p.ly = accelerate ? 32767 : -32768;
+    // Right analog stick: Garage 360-degree camera orbit drag.
+    if (rstick_x != 0) p.rx = rstick_x;
+    if (rstick_y != 0) p.ry = rstick_y;
 }
 #ifdef _WIN32
 static std::atomic<bool> g_key_state[256] = {};
@@ -266,6 +274,16 @@ void SetVirtualLeftStick(float x, float y) {
     };
     g_virtual_lx.store(to_axis(x), std::memory_order_relaxed);
     g_virtual_ly.store(to_axis(y), std::memory_order_relaxed);
+}
+
+void SetVirtualRightStick(float x, float y) {
+    auto to_axis = [](float v) -> int16_t {
+        if (v < -1.0f) v = -1.0f;
+        if (v > 1.0f) v = 1.0f;
+        return static_cast<int16_t>(v < 0.0f ? v * 32768.0f : v * 32767.0f);
+    };
+    g_virtual_rx.store(to_axis(x), std::memory_order_relaxed);
+    g_virtual_ry.store(to_axis(y), std::memory_order_relaxed);
 }
 
 void SetUiMode(UiMode mode) {

@@ -14,7 +14,13 @@ void CloseSockets() {}
 
 namespace gpu::render {
 const Config& Get() {
-    static const Config c{};
+    static const Config c = [] {
+        Config cfg{};
+        // Enable kLightShadow so Mc3RenderCar populates s.host with live vehCar matrices
+        // for the iOS Metal real-time car headlight beam pass.
+        cfg.effective = kLightShadow;
+        return cfg;
+    }();
     return c;
 }
 bool MotionBlurTuneReady() { return false; }

@@ -39,6 +39,8 @@ enum class UiMode : uint8_t {
 void SetVirtualControl(VirtualControl control, bool down);
 // Set the virtual left analog stick axes in [-1.0, 1.0] (+x right, +y up).
 void SetVirtualLeftStick(float x, float y);
+// Set the virtual right analog stick axes in [-1.0, 1.0] (+x right, +y up) for Garage camera orbit.
+void SetVirtualRightStick(float x, float y);
 void SetUiMode(UiMode mode);
 UiMode GetUiMode();
 
