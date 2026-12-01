@@ -28,6 +28,7 @@ add_executable(MC3iOSApp MACOSX_BUNDLE
     "${CMAKE_CURRENT_LIST_DIR}/app_stub.mm"
     "${CMAKE_CURRENT_LIST_DIR}/MC3DebugOverlay.mm"
     "${CMAKE_CURRENT_LIST_DIR}/../sdk/runtime/core/input.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../sdk/runtime/core/ios_gamepad.mm"
     "${CMAKE_CURRENT_LIST_DIR}/../sdk/runtime/core/log.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../sdk/runtime/app/ios_touch_controls.mm"
     "${CMAKE_CURRENT_LIST_DIR}/../sdk/runtime/cpu/dispatch.cpp"
@@ -125,4 +126,5 @@ target_link_libraries(MC3iOSApp PRIVATE
     "-framework QuartzCore"
     "-framework Metal"
     "-framework AudioToolbox"
+    "-framework GameController"
 )

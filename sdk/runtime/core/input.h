@@ -43,5 +43,7 @@ void SetVirtualLeftStick(float x, float y);
 void SetVirtualRightStick(float x, float y);
 void SetUiMode(UiMode mode);
 UiMode GetUiMode();
+// Returns true while at least one physical Bluetooth/MFi/USB gamepad is connected.
+bool HasPhysicalController();
 
 }  // namespace input

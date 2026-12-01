@@ -445,6 +445,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     // Single-finger touch-drag on open screen space in Menu/Garage mode -> virtual right stick (360° orbit).
     UITouch* _camDragTouch;
     CGPoint _camDragOrigin;
+    BOOL _physicalControllerConnected;
 }
 
 - (UIButton*)makeButtonForSpec:(const ControlSpec&)spec tag:(NSInteger)tag outHasIcon:(BOOL*)outHasIcon {
@@ -844,6 +845,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     _activeMode = _lastAutoMode;
     _manualOverride = NO;
     _useArrowSteering = NO;
+    _physicalControllerConnected = input::HasPhysicalController() ? YES : NO;
 
     [self loadHudPreferences];
     [self applySteerStyleVisibility];
@@ -968,37 +970,40 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
 }
 
 - (void)applyHudOpacity {
+    const BOOL showTouch = _editMode || !_physicalControllerConnected;
     const BOOL driving = (_activeMode == UiMode::Driving);
-    _drivingContainer.alpha = driving ? _hudOpacity : 0.0;
-    _menuContainer.alpha = driving ? 0.0 : _hudOpacity;
+    _drivingContainer.alpha = (showTouch && driving) ? _hudOpacity : 0.0;
+    _menuContainer.alpha = (showTouch && !driving) ? _hudOpacity : 0.0;
     _hudEditButton.alpha = _editMode ? 1.0 : _hudOpacity;
     _fpsLabel.alpha = _hudOpacity;
 }
 
 - (void)applyActiveModeAnimated:(BOOL)animated {
+    const BOOL showTouch = _editMode || !_physicalControllerConnected;
     const BOOL driving = (_activeMode == UiMode::Driving);
     void (^update)(void) = ^{
-        _drivingContainer.alpha = driving ? _hudOpacity : 0.0;
-        _menuContainer.alpha = driving ? 0.0 : _hudOpacity;
+        _drivingContainer.alpha = (showTouch && driving) ? _hudOpacity : 0.0;
+        _menuContainer.alpha = (showTouch && !driving) ? _hudOpacity : 0.0;
         _hudEditButton.alpha = _editMode ? 1.0 : _hudOpacity;
         _fpsLabel.alpha = _hudOpacity;
     };
     _drivingContainer.hidden = NO;
     _menuContainer.hidden = NO;
-    _drivingContainer.userInteractionEnabled = !_editMode && driving;
-    _menuContainer.userInteractionEnabled = !_editMode && !driving;
+    _drivingContainer.userInteractionEnabled = !_editMode && showTouch && driving;
+    _menuContainer.userInteractionEnabled = !_editMode && showTouch && !driving;
     if (animated) {
         [UIView animateWithDuration:0.16
                          animations:update
                          completion:^(BOOL finished) {
             (void)finished;
-            _drivingContainer.hidden = !(_activeMode == UiMode::Driving);
-            _menuContainer.hidden = (_activeMode == UiMode::Driving);
+            const BOOL curShow = _editMode || !_physicalControllerConnected;
+            _drivingContainer.hidden = !(curShow && _activeMode == UiMode::Driving);
+            _menuContainer.hidden = !(curShow && _activeMode != UiMode::Driving);
         }];
     } else {
         update();
-        _drivingContainer.hidden = !driving;
-        _menuContainer.hidden = driving;
+        _drivingContainer.hidden = !(showTouch && driving);
+        _menuContainer.hidden = !(showTouch && !driving);
     }
 }
 
@@ -1117,10 +1122,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     _editorPanel.hidden = !enabled;
     [self updateMinimapPreviewVisibility];
 
-    const BOOL driving = (_activeMode == UiMode::Driving);
-    _drivingContainer.userInteractionEnabled = !enabled && driving;
-    _menuContainer.userInteractionEnabled = !enabled && !driving;
-
     if (enabled) {
         [self bringSubviewToFront:_minimapPreviewLabel];
         [self bringSubviewToFront:_editOverlay];
@@ -1130,7 +1131,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     } else {
         [self saveHudPreferences];
     }
-    [self applyHudOpacity];
+    [self applyActiveModeAnimated:NO];
     [self refreshSelectionHighlight];
 }
 
@@ -1310,6 +1311,15 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     }
 
     if (_editMode) return;
+
+    const BOOL hasPad = input::HasPhysicalController() ? YES : NO;
+    if (hasPad != _physicalControllerConnected) {
+        _physicalControllerConnected = hasPad;
+        if (hasPad) {
+            [self releaseAllControls];
+        }
+        [self applyActiveModeAnimated:YES];
+    }
 
     const UiMode autoMode = input::GetUiMode();
     if (autoMode != _lastAutoMode) {

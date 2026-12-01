@@ -27,6 +27,12 @@
 
 namespace input {
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+void InitIosGamepads();
+bool PollIosGamepad(int port, Pad& out);
+bool HasIosGamepad();
+#endif
+
 namespace {
 
 // a controller takes the lowest free port when it is plugged in and keeps it until it is unplugged
@@ -202,10 +208,9 @@ void MergeWindowsKeyboard(Pad& p) {
 void Init() {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     // On iOS, SDL_Init conflicts with the UIKit main event loop and crashes on launch.
-    // Virtual controls (SetVirtualControl / Poll) work entirely without SDL —
-    // SDL is only needed for physical gamepad support on desktop/Windows.
-    // Physical MFi/controller support can be added later via GameController.framework.
-    LOGI("input: iOS mode — virtual controls only, SDL skipped");
+    // Use Apple's native GameController.framework (PS4 DualShock 4, PS5 DualSense,
+    // Xbox One/Series, Switch Pro, MFi/Backbone) alongside the virtual touch overlay.
+    InitIosGamepads();
     return;
 #else
     // WGI reads the triggers apart and HIDAPI takes PlayStation and Switch pads. Reads come from the guest's threads,
@@ -294,10 +299,24 @@ UiMode GetUiMode() {
     return static_cast<UiMode>(g_ui_mode.load(std::memory_order_relaxed));
 }
 
+bool HasPhysicalController() {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    return HasIosGamepad();
+#else
+    std::lock_guard lock(g_lock);
+    for (SDL_Gamepad* pad : g_pads)
+        if (pad) return true;
+    return false;
+#endif
+}
+
 Pad Poll(int port) {
     Pad p;
     {
         std::lock_guard lock(g_lock);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        PollIosGamepad(port, p);
+#else
         UpdatePads();
         if (SDL_Gamepad* pad = port >= 0 && port < 4 ? g_pads[port] : nullptr) {
             p.connected = true;
@@ -345,6 +364,7 @@ Pad Poll(int port) {
             p.ly = key[SDL_SCANCODE_W] ? 32767 : key[SDL_SCANCODE_S] ? -32768 : 0;
 #endif
         }
+#endif
         if (port == 0) {
             MergeVirtualControls(p);
 #ifdef _WIN32

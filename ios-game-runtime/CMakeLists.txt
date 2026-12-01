@@ -30,6 +30,7 @@ FetchContent_MakeAvailable(SDL3)
 
 add_library(MC3IOSRuntimeCompileCheck OBJECT
     "${CMAKE_CURRENT_LIST_DIR}/../sdk/runtime/core/input.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../sdk/runtime/core/ios_gamepad.mm"
     "${CMAKE_CURRENT_LIST_DIR}/../sdk/runtime/core/log.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/../sdk/runtime/app/ios_touch_controls.mm")
 
@@ -38,7 +39,7 @@ target_include_directories(MC3IOSRuntimeCompileCheck PRIVATE
 target_compile_options(MC3IOSRuntimeCompileCheck PRIVATE
     $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
 target_link_libraries(MC3IOSRuntimeCompileCheck PRIVATE SDL3::SDL3-static
-    "-framework UIKit" "-framework QuartzCore" "-framework Foundation")
+    "-framework UIKit" "-framework QuartzCore" "-framework Foundation" "-framework GameController")
 
 set_target_properties(MC3IOSRuntimeCompileCheck PROPERTIES
     XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO"
