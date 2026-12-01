@@ -19,14 +19,14 @@
   <img src="https://img.shields.io/badge/platform-iPhone_%2F_iPad-007AFF?style=flat" alt="Platform iPhone / iPad" />
   <img src="https://img.shields.io/badge/Xbox_XDK-5849-107C10?style=flat" alt="Xbox XDK 5849" />
   <img src="https://img.shields.io/badge/audio-DirectSound_%2F_AudioQueue-14B8A6?style=flat" alt="Audio DirectSound / AudioQueue" />
-  <img src="https://img.shields.io/badge/input-Liquid_Glass_HUD_%2F_Gamepad-22C55E?style=flat" alt="Input Liquid Glass HUD / Gamepad" />
+  <img src="https://img.shields.io/badge/input-Liquid_Glass_Touch_HUD-22C55E?style=flat" alt="Input Liquid Glass Touch HUD" />
   <img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat" alt="License GPL-3.0" />
   <img src="https://img.shields.io/badge/game_data-not_included-E11D48?style=flat" alt="Game Data Not Included" />
 </p>
 
 **Midnight3Metal** is a native **iOS (ARM64 / Apple Metal)** static recompilation port of the original Xbox **Midnight Club 3: DUB Edition Remix**, developed by **Prams43**.
 
-Instead of running an x86 CPU emulator or requiring JIT, the original Xbox executable (`default.xbe`) is statically recompiled ahead of time into portable C++ and linked against a native iOS runtime powered by **Apple Metal**, **Audio Queue Services**, and **UIKit** touch & controller input — delivering smooth **50–60 FPS** gameplay natively on iPhone and iPad with **no jailbreak and no JIT**.
+Instead of running an x86 CPU emulator or requiring JIT, the original Xbox executable (`default.xbe`) is statically recompiled ahead of time into portable C++ and linked against a native iOS runtime powered by **Apple Metal**, **Audio Queue Services**, and **UIKit** Liquid Glass touch controls — delivering smooth **50–60 FPS** gameplay natively on iPhone and iPad with **no jailbreak and no JIT**.
 
 > **Disclaimer:** This repository contains **source code, runtime libraries, and build configuration only**. No copyrighted game binaries (`default.xbe`), assets, textures, audio, or Xbox SDK files are included. You must supply your own legally obtained original Xbox copy of *Midnight Club 3: DUB Edition Remix*.
 
@@ -86,8 +86,7 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
 | **Garage & Car Customization** | ✅ Working | 128 MB guest memory mode expands the game heap (47 MB → 111 MB) to prevent Garage OOM crashes |
 | **Audio (Music + 3D Vehicle SFX)** | ✅ Working | 48 kHz DirectSound/XACT mixer on Audio Queue Services; smooth track skipping & 3D engine/NOS/crash SFX |
 | **Bink FMV Cutscenes** | ✅ Working | Intro & career Bink movies decoded and rendered natively |
-| **Touch Controls & HUD/Minimap Editor** | ✅ Working | iOS Liquid Glass icons, Steer Arrows / Analog Stick, draggable & resizable buttons and in-game minimap |
-| **Bluetooth / MFi / Xbox / PS Gamepads** | ✅ Working | Native controller input via SDL3 / iOS GameController |
+| **Touch Controls & HUD/Minimap Editor** | ✅ Working | iOS Liquid Glass icons, Steer Arrows / Analog Stick, Garage 360° touch-drag camera, draggable & resizable buttons and in-game minimap |
 | **Save Data & Profiles** | ✅ Working | Persisted in `MC3 Remix/save/E/UDATA/54540079/` |
 | **Xbox Live / Online Multiplayer** | ⛔ Offline | Stubbed cleanly so single-player career, arcade, and garage work without errors |
 
@@ -156,10 +155,8 @@ No jailbreak and **no JIT** are required.
 ## Controls
 
 - **Touch Controls (Liquid Glass HUD):**
-  - Automatically switches between **Driving** (gas, brake/reverse, handbrake, nitro, special/zone, steer arrows or analog stick, pause, map, camera, look back, headlights, next track) and **Menu / Garage** (D-pad, accept, back, view, sliders).
+  - Automatically switches between **Driving** (gas, brake/reverse, handbrake, nitro, special/zone, steer arrows or analog stick, pause, map, camera, look back, headlights, next track) and **Menu / Garage** (D-pad, accept, back, view, zoom, and single-finger drag on screen to orbit the Garage camera 360°).
   - Tap **`⚙`** in the top bar at any time to drag/resize buttons and reposition the in-game minimap.
-- **Physical Controllers:**
-  - Connect any **Bluetooth / MFi / Xbox / PlayStation** controller for full native analog steering, triggers, and menu navigation.
 
 ---
 
