@@ -112,7 +112,7 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
   - Lets you configure resolution, filtering, FPS cap, motion blur, minimap position, steering mode, FPS overlay, and audio before entering the game.
 - **iOS Liquid Glass Touch HUD & Live Minimap Editor (`sdk/runtime/app/ios_touch_controls.mm`)**
   - Custom translucent **iOS Liquid Glass** button icon set (gas/brake pedals, analog stick / steer arrows, handbrake, nitro, special ability, camera, look back, headlights, next track, pause, map, and menu controls).
-  - Auto-switches between **Driving** and **Menu / Garage** control layouts (with manual override).
+  - Auto-switches between **Driving** and **Menu / Garage** control layouts (with manual override), including single-finger touch-drag anywhere on screen to smoothly orbit the Garage camera 360° alongside `ZOOM-`/`ZOOM+` and `VIEW`.
   - Tap **`⚙`** in-game to open the frosted-glass **HUD Editor** — drag any touch button **or the in-game Xbox minimap** anywhere on screen, resize individual buttons or scale the entire HUD, adjust opacity, toggle minimap/FPS visibility, and save your layout across sessions.
 - **Automated CI iOS IPA Build (`.github/workflows/ios-build.yml`)**
   - Compiles an unsigned ARM64 Release `.ipa` on `macos-15` via Xcode with **`ccache`** and cached `xbe_recomp` builds for fast incremental CI runs.
@@ -155,7 +155,8 @@ No jailbreak and **no JIT** are required.
 ## Controls
 
 - **Touch Controls (Liquid Glass HUD):**
-  - Automatically switches between **Driving** (gas, brake/reverse, handbrake, nitro, special/zone, steer arrows or analog stick, pause, map, camera, look back, headlights, next track) and **Menu / Garage** (D-pad, accept, back, view, zoom, and single-finger drag on screen to orbit the Garage camera 360°).
+  - Automatically switches between **Driving** (gas, brake/reverse, handbrake, nitro, special/zone, steer arrows or analog stick, pause, map, camera, look back, headlights, next track) and **Menu / Garage** (D-pad, accept, back, `VIEW`, `ZOOM-`/`ZOOM+`).
+  - **Garage 360° Camera:** Touch and drag anywhere on the open screen in the Garage to rotate and tilt around your vehicle smoothly.
   - Tap **`⚙`** in the top bar at any time to drag/resize buttons and reposition the in-game minimap.
 
 ---
