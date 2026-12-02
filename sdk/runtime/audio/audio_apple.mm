@@ -17,8 +17,8 @@
 namespace audio {
 namespace {
 
-constexpr UInt32 kFramesPerBuffer = kRate / 100;
-constexpr UInt32 kBufferCount = 3;
+constexpr UInt32 kFramesPerBuffer = kRate / 50;
+constexpr UInt32 kBufferCount = 4;
 
 // Global hot-swappable render callback. Protected by a simple spinlock via
 // std::atomic so dsound can replace it without restarting the audio queue.

@@ -425,20 +425,25 @@ void Deactivate(Voice& v) {
     if (v.active) v.active = v.paused = v.ending = false;
 }
 
+int64_t NowMs();
+
 void Render(float* out, uint32_t frames) {
     std::memset(out, 0, frames * 2 * sizeof(float));
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    // If the main thread hasn't pumped DirectSoundDoWork recently (> 75 ms, e.g. during a
-    // Metal shader compile hitch), hold the last queued packet on active non-ending streams
-    // rather than draining it dry and starving XACT's music streamer.
     const int64_t last_pump = g_pumped.load(std::memory_order_relaxed);
-    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::steady_clock::now().time_since_epoch())
-                               .count();
-    const bool main_stalled = (last_pump != 0 && (now_ms - last_pump) > 75);
+    const int64_t now_ms = NowMs();
+    const bool main_stalled = (last_pump != 0 && (now_ms - last_pump) > 40);
     for (auto& [obj, v] : g_voices) {
         if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
-        if (v.stream && !v.ending && main_stalled && v.packets.size() <= 1) continue;
+        bool has_pending_done = false;
+        if (v.stream && !v.ending && v.callback != 0) {
+            for (const auto& d : g_done) {
+                if (d.voice == v.obj) {
+                    has_pending_done = true;
+                    break;
+                }
+            }
+        }
         float g[2][2];
         Levels(v, g);
         uint32_t base = v.data + v.play_start;
@@ -452,16 +457,27 @@ void Render(float* out, uint32_t frames) {
             float a, b, a1, b1;  // this frame and the next, interpolated between
             if (v.stream) {
                 while (!v.packets.empty() && f >= FramesOf(v, v.packets.front().size)) {
+                    // Hold the final queued packet on a live non-ending stream while earlier
+                    // completions are still awaiting DirectSoundDoWork (or the main thread is
+                    // mid-hitch). This prevents XACT's 2-packet music streamer from draining
+                    // to 0 packets during Metal shader compiles and skipping to another song.
+                    if (v.packets.size() == 1 && !v.ending && (has_pending_done || main_stalled)) {
+                        v.pos = double(FramesOf(v, v.packets.front().size));
+                        break;
+                    }
                     Packet pk = v.packets.front();
                     v.packets.pop_front();
                     pk.used = pk.size;
                     Complete(v, pk, 0);
+                    if (v.callback != 0) has_pending_done = true;
                     v.pos -= FramesOf(v, pk.size);
                     f = uint32_t(v.pos);
                 }
-                if (v.packets.empty()) {
-                    v.pos = 0;
-                    if (v.ending) Deactivate(v);
+                if (v.packets.empty() || f >= FramesOf(v, v.packets.front().size)) {
+                    if (v.packets.empty()) {
+                        v.pos = 0;
+                        if (v.ending) Deactivate(v);
+                    }
                     break;
                 }
                 Packet& pk = v.packets.front();
@@ -1374,7 +1390,6 @@ STREAM(Flush, 1) {
 STREAM(FlushEx, 4) {
     const bool async_cb = (a[3] & 1u) != 0;   // DSSTREAMFLUSHEX_ASYNC
     const bool env_flush = (a[3] & 6u) != 0;  // DSSTREAMFLUSHEX_ENVELOPE | DSSTREAMFLUSHEX_ENVELOPE2
-    v.flushed_env = env_flush;
     if (a[3] && !v.active && v.packets.empty()) {
         bool has_done = false;
         for (const auto& d : g_done) {
@@ -1383,15 +1398,22 @@ STREAM(FlushEx, 4) {
                 break;
             }
         }
-        if (!has_done) return 0;
+        if (!has_done) {
+            // Never poison an already-idle stream with flushed_env when reusing it.
+            if (!env_flush) v.flushed_env = false;
+            return 0;
+        }
     }
+    v.flushed_env = env_flush;
     FlushStream(v, async_cb);
     return 0;
 }
 STREAM(Pause, 2) {
-    if (a[1] == 0 || a[1] == 2) v.flushed_env = false;  // DSSPAUSE_RESUME / DSSPAUSE_SYNCHPLAYBACK
-    v.paused = (a[1] == 1 || a[1] == 3);                // DSSPAUSE_PAUSE, DSSPAUSE_PAUSENOACTIVATE
-    v.sync = (a[1] == 2);                               // DSSPAUSE_SYNCHPLAYBACK
+    // Any Pause transition (including DSSPAUSE_PAUSE before pre-buffering a new track on a
+    // reused XACT stream) resets an earlier envelope flush so new packets are not E_ABORTed.
+    v.flushed_env = false;
+    v.paused = (a[1] == 1 || a[1] == 3);  // DSSPAUSE_PAUSE, DSSPAUSE_PAUSENOACTIVATE
+    v.sync = (a[1] == 2);                 // DSSPAUSE_SYNCHPLAYBACK
     return 0;
 }
 STREAM(SetVolume, 2) {

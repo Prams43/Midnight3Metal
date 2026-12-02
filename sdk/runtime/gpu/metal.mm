@@ -135,6 +135,19 @@ fragment float4 clear_fs(constant float4& col [[buffer(0)]]) {
     return col;
 }
 
+struct DepthCopyOut {
+    float depth [[depth(any)]];
+};
+
+fragment DepthCopyOut depth_copy_fs(BlitOut in [[stage_in]],
+                                    depth2d<float> depthTex [[texture(0)]]) {
+    const uint2 srcSize = uint2(depthTex.get_width(), depthTex.get_height());
+    const uint2 coord = min(uint2(in.uv * float2(srcSize)), srcSize - uint2(1u));
+    DepthCopyOut o;
+    o.depth = depthTex.read(coord, 0);
+    return o;
+}
+
 struct HeadlightBeamData {
     float4 lp;   // xyz = world position, w = range
     float4 ld;   // xyz = normalized direction, w = cos(outer_half_angle)
@@ -412,6 +425,7 @@ public:
         id<MTLFunction> blitFsRgba = [blitLib newFunctionWithName:@"blit_fs_rgba"];
         id<MTLFunction> speedBlurFs = [blitLib newFunctionWithName:@"speed_blur_fs"];
         id<MTLFunction> headlightBeamFs = [blitLib newFunctionWithName:@"headlight_beam_fs"];
+        id<MTLFunction> depthCopyFs = [blitLib newFunctionWithName:@"depth_copy_fs"];
         clear_vs_ = [blitLib newFunctionWithName:@"clear_vs"];
         clear_fs_ = [blitLib newFunctionWithName:@"clear_fs"];
         if (blitVs && blitFsOpaque && blitFsRgba) {
@@ -422,6 +436,18 @@ public:
             blit_present_pso_ = [device_ newRenderPipelineStateWithDescriptor:bd error:&err];
             bd.fragmentFunction = blitFsRgba;
             blit_copy_pso_ = [device_ newRenderPipelineStateWithDescriptor:bd error:&err];
+            if (depthCopyFs) {
+                MTLRenderPipelineDescriptor* dd = [[MTLRenderPipelineDescriptor alloc] init];
+                dd.vertexFunction = blitVs;
+                dd.fragmentFunction = depthCopyFs;
+                dd.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
+                dd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+                dd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+                depth_copy_pso_ = [device_ newRenderPipelineStateWithDescriptor:dd error:&err];
+                if (!depth_copy_pso_ && err) {
+                    LOGE("metal: depth_copy_pso failed: %s", [[err localizedDescription] UTF8String]);
+                }
+            }
             if (headlightBeamFs) {
                 MTLRenderPipelineDescriptor* hd = [[MTLRenderPipelineDescriptor alloc] init];
                 hd.vertexFunction = blitVs;
@@ -701,6 +727,10 @@ public:
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
         if (!pipeline_ || !layer_) return;
+        // MC3 downsamples the 640x480 depth buffer into a 320x240 depth buffer by binding both
+        // as color surfaces; intercept it before DrawImpl so car underglow neon light volumes
+        // depth-test against real scene geometry instead of an empty depth buffer.
+        if (DepthCopy(s)) return;
         if (IsDepthSurface(s.rt)) return;
         DrawImpl(s, prim, start, count, indices);
     }
@@ -823,6 +853,7 @@ public:
         float tex_dims[4][2] = {{1.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 1.0f}};
         bool stage_is_rt[4] = {};
         uint32_t stage_rt_w[4] = {}, stage_rt_h[4] = {};
+        uint32_t stage_rt_pw[4] = {}, stage_rt_ph[4] = {};
         for (int t = 0; t < 4; ++t) {
             if (s.textures[t]) {
                 TextureDesc td{};
@@ -835,6 +866,8 @@ public:
                     if (is_rt) {
                         stage_rt_w[t] = td.width;
                         stage_rt_h[t] = td.height;
+                        stage_rt_pw[t] = uint32_t(mt.width);
+                        stage_rt_ph[t] = uint32_t(mt.height);
                     }
                     tex_info[t].kind = (mt.textureType == MTLTextureTypeCube) ? kTexCube
                                      : (mt.textureType == MTLTextureType3D)   ? kTex3D
@@ -1248,7 +1281,8 @@ public:
             } else {
                 std::memset(&dc, 0, sizeof(dc));
             }
-            FillDrawConstants(s, fk, dc, tex_dims, target_w, target_h, is_prog_vs, a.pretransformed);
+            FillDrawConstants(s, fk, dc, tex_dims, stage_is_rt, stage_rt_pw, stage_rt_ph,
+                              target_w, target_h, is_prog_vs, a.pretransformed);
             id<MTLBuffer> dc_buf = nil;
             NSUInteger dc_off = 0;
             if (!AllocateRing(&dc, sizeof(dc), 256, dc_buf, dc_off)) return;
@@ -1604,6 +1638,7 @@ private:
     }
 
     void FillDrawConstants(const State& s, const FixedKey& fk, DrawConstants& dc, const float tex_dims[4][2],
+                           const bool stage_is_rt[4], const uint32_t stage_rt_pw[4], const uint32_t stage_rt_ph[4],
                            uint32_t target_w, uint32_t target_h, bool is_prog_vs, bool pretransformed) {
         const float gw = float(target_w ? target_w : guest_width_);
         const float gh = float(target_h ? target_h : guest_height_);
@@ -1658,6 +1693,11 @@ private:
         for (int t = 0; t < 4; ++t) {
             dc.texsize[t][0] = tex_dims[t][0];
             dc.texsize[t][1] = tex_dims[t][1];
+            if (stage_is_rt[t] && stage_rt_pw[t] > 0 && stage_rt_ph[t] > 0) {
+                // NV2A samples pixels at integer positions while Metal/D3D12 sample half a pixel on.
+                dc.texsize[t][2] = -0.5f / float(stage_rt_pw[t]);
+                dc.texsize[t][3] = -0.5f / float(stage_rt_ph[t]);
+            }
             const auto& ts = s.tss[size_t(t)];
             dc.bump[t][0] = f32(ts[kTssBumpEnvMat00]);
             dc.bump[t][1] = f32(ts[kTssBumpEnvMat01]);
@@ -2000,12 +2040,16 @@ private:
         return ct;
     }
 
+    static uint64_t DepthKey(uint32_t zs_va, uint32_t w, uint32_t h) {
+        return (uint64_t(zs_va) << 32) | (uint64_t(w & 0xFFFFu) << 16) | uint64_t(h & 0xFFFFu);
+    }
+
     DepthTarget& EnsureDepthTarget(uint32_t zs_va, uint32_t w, uint32_t h) {
         if (!w) w = guest_width_;
         if (!h) h = guest_height_;
         uint32_t pw = w, ph = h;
         PhysicalTargetSize(w, h, pw, ph);
-        const uint64_t key = (uint64_t(zs_va) << 32) | (uint64_t(w & 0xFFFFu) << 16) | uint64_t(h & 0xFFFFu);
+        const uint64_t key = DepthKey(zs_va, w, h);
         auto& dt = depth_rts_[key];
         if (!dt.tex || dt.w != w || dt.h != h || dt.phys_w != pw || dt.phys_h != ph) {
             MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
@@ -2025,6 +2069,84 @@ private:
             dt.clear_stencil = 0;
         }
         return dt;
+    }
+
+    void FlushDepthClear(DepthTarget& dt) {
+        if ((!dt.pending_clear && !dt.pending_stencil_clear) || !dt.tex) return;
+        EndEncoder();
+        if (!EnsureCommandBuffer()) return;
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.depthAttachment.texture = dt.tex;
+        pass.depthAttachment.loadAction = dt.pending_clear ? MTLLoadActionClear : MTLLoadActionLoad;
+        pass.depthAttachment.clearDepth = dt.clear_depth;
+        pass.depthAttachment.storeAction = MTLStoreActionStore;
+        pass.stencilAttachment.texture = dt.tex;
+        pass.stencilAttachment.loadAction = dt.pending_stencil_clear ? MTLLoadActionClear : MTLLoadActionLoad;
+        pass.stencilAttachment.clearStencil = dt.clear_stencil;
+        pass.stencilAttachment.storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cmd_buf_ renderCommandEncoderWithDescriptor:pass];
+        if (enc) [enc endEncoding];
+        dt.pending_clear = false;
+        dt.pending_stencil_clear = false;
+    }
+
+    // A depth buffer drawn as colour into another depth buffer's memory: copy/downsample as depth.
+    // Mirrors D3D12Backend::DepthCopy so MC3's 320x240 car underglow neon light volumes test
+    // against downsampled scene depth instead of an empty buffer.
+    bool DepthCopy(const State& s) {
+        TextureDesc d;
+        if (!s.rt.header || !s.textures[0] || !Describe(s.textures[0], d) || Format(d.format).depth ||
+            d.cube || d.depth != 1) {
+            return false;
+        }
+        const uint64_t src_key = DepthKey(d.data, d.width, d.height);
+        auto si = depth_rts_.find(src_key);
+        if (si == depth_rts_.end() || !si->second.tex) return false;
+
+        uint32_t gw = 0, gh = 0;
+        SurfaceSize(s.rt, gw, gh);
+        if (!gw || !gh) return false;
+        const uint32_t dst_va = mem::VirtualFromPhysical(s.rt.data);
+        const uint64_t dst_key = DepthKey(dst_va, gw, gh);
+        auto di = depth_rts_.find(dst_key);
+        if (di == depth_rts_.end()) {
+            // Handle frame-1 640x480 -> 320x240 depth downsample before dst has been cleared/bound as ZS.
+            if (dst_key == src_key || gw * 2 != d.width || gh * 2 != d.height) return false;
+            EnsureDepthTarget(dst_va, gw, gh);
+            di = depth_rts_.find(dst_key);
+            si = depth_rts_.find(src_key);
+        }
+        if (di == depth_rts_.end() || si == depth_rts_.end() || di == si || !di->second.tex || !depth_copy_pso_) {
+            return false;
+        }
+
+        DepthTarget& src = si->second;
+        DepthTarget& dst = di->second;
+        @autoreleasepool {
+            EndEncoder();
+            if (src.pending_clear) FlushDepthClear(src);
+            if (!EnsureCommandBuffer()) return true;
+            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.depthAttachment.texture = dst.tex;
+            pass.depthAttachment.loadAction = MTLLoadActionDontCare;
+            pass.depthAttachment.storeAction = MTLStoreActionStore;
+            pass.stencilAttachment.texture = dst.tex;
+            pass.stencilAttachment.loadAction = dst.pending_stencil_clear ? MTLLoadActionClear : MTLLoadActionLoad;
+            pass.stencilAttachment.clearStencil = dst.clear_stencil;
+            pass.stencilAttachment.storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cmd_buf_ renderCommandEncoderWithDescriptor:pass];
+            if (enc) {
+                [enc setRenderPipelineState:depth_copy_pso_];
+                id<MTLDepthStencilState> dss = GetDepthStencil(true, true, 8 /* ALWAYS */);
+                if (dss) [enc setDepthStencilState:dss];
+                [enc setFragmentTexture:src.tex atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [enc endEncoding];
+            }
+            dst.pending_clear = false;
+            dst.pending_stencil_clear = false;
+        }
+        return true;
     }
 
     void ApplyHeadlightBeams() {
@@ -2556,6 +2678,7 @@ private:
     id<MTLRenderPipelineState> blit_copy_pso_ = nil;
     id<MTLRenderPipelineState> speed_blur_pso_ = nil;
     id<MTLRenderPipelineState> headlight_beam_pso_ = nil;
+    id<MTLRenderPipelineState> depth_copy_pso_ = nil;
     id<MTLFunction> clear_vs_ = nil;
     id<MTLFunction> clear_fs_ = nil;
     std::unordered_map<uint32_t, id<MTLRenderPipelineState>> clear_pso_cache_;

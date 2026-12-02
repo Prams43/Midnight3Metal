@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstring>
 
 #ifdef _WIN32
@@ -71,8 +72,18 @@ uint32_t Disc::ReadAt(uint64_t at, void* out, uint32_t len) const {
     if (!GetOverlappedResult(HANDLE(file_), &o, &got, TRUE)) return 0;
     return got;
 #else
-    ssize_t got = pread(int(file_), out, len, off_t(at));
-    return got > 0 ? uint32_t(got) : 0;
+    auto* dst = static_cast<uint8_t*>(out);
+    uint32_t total = 0;
+    while (total < len) {
+        ssize_t got = pread(int(file_), dst + total, len - total, off_t(at + total));
+        if (got > 0) {
+            total += uint32_t(got);
+            continue;
+        }
+        if (got < 0 && errno == EINTR) continue;
+        break;
+    }
+    return total;
 #endif
 }
 

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -638,24 +639,44 @@ static uint32_t Transfer(const Args& a, bool write, uint32_t pages) {
     if (f->fp) {
         // Avoid redundant fseeko on sequential reads: BSD/Darwin stdio discards the
         // read buffer on seek/direction changes, causing multi-millisecond stalls on audio streams.
-        if (pos != f->fp_pos || write != f->last_write) {
+        const bool dirty_flags = std::feof(f->fp) || std::ferror(f->fp);
+        if (dirty_flags) std::clearerr(f->fp);
+        if (dirty_flags || pos != f->fp_pos || write != f->last_write) {
             Seek(f->fp, pos);
             f->fp_pos = pos;
         }
     }
     uint32_t n = 0;
+    bool io_err = false;
     while (n < len) {
         uint32_t at = pages ? R32(pages + n / 0x1000 * 8) + n % 0x1000 : buf + n;
-        uint32_t chunk = pages ? std::min(len - n, 0x1000 - n % 0x1000) : len;
-        size_t done = f->entry ? MountedDisc()->Read(*f->entry, pos + n, HostPtr(at), chunk)
-                      : write  ? std::fwrite(HostPtr(at), 1, chunk, f->fp)
-                               : std::fread(HostPtr(at), 1, chunk, f->fp);
+        uint32_t chunk = pages ? std::min(len - n, 0x1000 - n % 0x1000) : (len - n);
+        size_t done = 0;
+        if (f->entry) {
+            done = MountedDisc()->Read(*f->entry, pos + n, HostPtr(at), chunk);
+        } else if (write) {
+            do {
+                errno = 0;
+                done = std::fwrite(HostPtr(at), 1, chunk, f->fp);
+                if (done > 0 || !std::ferror(f->fp) || errno != EINTR) break;
+                std::clearerr(f->fp);
+            } while (true);
+            if (done < chunk && std::ferror(f->fp)) io_err = true;
+        } else {
+            do {
+                errno = 0;
+                done = std::fread(HostPtr(at), 1, chunk, f->fp);
+                if (done > 0 || !std::ferror(f->fp) || errno != EINTR) break;
+                std::clearerr(f->fp);
+            } while (true);
+            if (done < chunk && std::ferror(f->fp)) io_err = true;
+        }
         n += uint32_t(done);
         if (done < chunk) break;
     }
     f->pos = pos + n;
     if (f->fp) {
-        f->fp_pos = pos + n;
+        f->fp_pos = io_err ? ~0ull : (pos + n);
         f->last_write = write;
     }
     if (write && n) {
@@ -734,9 +755,11 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
     if (f->entry && cls != 14 && cls != 4) return kAccessDenied;
     std::error_code ec;
     switch (cls) {
-        case 14:  // position
+        case 14: {  // position
+            std::lock_guard<std::mutex> lock(f->io);
             f->pos = R64(in);
             break;
+        }
         case 19:  // allocation: only a size below the end of file cuts it
         case 20:  // end of file
             if (f->fp) {
