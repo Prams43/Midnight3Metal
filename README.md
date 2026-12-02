@@ -82,7 +82,7 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
 | **Native ARM64 Execution (No JIT)** | ✅ Working | Ahead-of-time static recompilation; runs on stock iOS 13.0+ devices |
 | **Direct Xbox `.iso` / `.xiso` Loading** | ✅ Working | Supports full Redump ISOs & XISOs directly — **no PC or extraction needed** (extracted files also supported) |
 | **Open-World Cities & Career / Tokyo Challenge** | ✅ Working | San Diego, Atlanta, Detroit, and Tokyo fully playable at up to **60 FPS** |
-| **Metal 3D Rendering & Shaders** | ✅ Working | NV2A fixed-function, vertex shaders, pixel combiners, P8 palettes, cube maps, depth-bias anti-Z-fighting |
+| **Metal 3D Rendering & Shaders** | ✅ Working | NV2A fixed-function, vertex shaders, pixel combiners, real-time headlight beams, `Depth32Float_Stencil8`, two-pass signed blend, P8 palettes, cube maps, depth-bias anti-Z-fighting |
 | **Garage & Car Customization** | ✅ Working | 128 MB guest memory mode expands the game heap (47 MB → 111 MB) to prevent Garage OOM crashes |
 | **Audio (Music + 3D Vehicle SFX)** | ✅ Working | 48 kHz DirectSound/XACT mixer on Audio Queue Services; smooth track skipping & 3D engine/NOS/crash SFX |
 | **Bink FMV Cutscenes** | ✅ Working | Intro & career Bink movies decoded and rendered natively |
@@ -100,7 +100,7 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
 
 - **Native Apple Metal Renderer (`sdk/runtime/gpu/metal.mm`)**
   - Translates NV2A fixed-function pipelines, programmable vertex shaders, and Xbox pixel combiners directly to Metal Shading Language (MSL).
-  - Supports offscreen render targets, feedback copies, viewport/scissor clipping, masked/sub-rect clears, NV2A polygon offset / depth-bias (eliminating road Z-fighting), backface culling, P8 paletted textures, cube/3D textures, and Bink video decoding.
+  - Supports offscreen render targets, feedback copies, viewport/scissor clipping, masked/sub-rect clears, hardware stencil (`Depth32Float_Stencil8`), two-pass signed blend (`ADD_SIGNED` / `REVSUBTRACT_SIGNED`), real-time depth-projected car headlight beams, NV2A polygon offset / depth-bias (eliminating road Z-fighting), backface culling, P8 paletted textures, cube/3D textures, and Bink video decoding.
   - Triple-buffered transient upload ring buffer (`MTLBuffer`), zero-copy vertex layouts, and per-encoder state caching for high frame rates without sacrificing visual quality.
   - Configurable **Resolution Scale** (`1.0x 480p` / `1.5x 720p` / `2.0x 960p`), **Anisotropic 8x Filtering**, **Frame Rate Cap** (`60` / `30 FPS`), and **Balanced Peripheral Motion Blur**.
 - **Xbox DirectSound & XACT Software Mixer (`sdk/runtime/xdk/dsound.cpp`)**
