@@ -84,7 +84,7 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
 | **Open-World Cities & Career / Tokyo Challenge** | ✅ Working | San Diego, Atlanta, Detroit, and Tokyo fully playable at up to **60 FPS** |
 | **Metal 3D Rendering & Shaders** | ✅ Working | NV2A fixed-function, vertex shaders, pixel combiners, real-time headlight beams, `Depth32Float_Stencil8`, two-pass signed blend, P8 palettes, cube maps, depth-bias anti-Z-fighting |
 | **Garage & Car Customization** | ✅ Working | 128 MB guest memory mode expands the game heap (47 MB → 111 MB) to prevent Garage OOM crashes |
-| **Audio (Music + 3D Vehicle SFX)** | ✅ Working | 48 kHz DirectSound/XACT mixer on Audio Queue Services; smooth track skipping & 3D engine/NOS/crash SFX |
+| **Audio (Music + 3D Vehicle SFX)** | ✅ Working | 48 kHz DirectSound/XACT mixer on Audio Queue Services; uninterrupted soundtrack playback, LFE/I3DL2 collision folddown & 3D engine/NOS/crash SFX |
 | **Bink FMV Cutscenes** | ✅ Working | Intro & career Bink movies decoded and rendered natively |
 | **Touch Controls & HUD/Minimap Editor** | ✅ Working | iOS Liquid Glass icons, Steer Arrows / Analog Stick, Garage 360° touch-drag camera, draggable & resizable buttons and in-game minimap |
 | **Save Data & Profiles** | ✅ Working | Persisted in `MC3 Remix/save/E/UDATA/54540079/` |
@@ -104,7 +104,7 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
   - Triple-buffered transient upload ring buffer (`MTLBuffer`), zero-copy vertex layouts, and per-encoder state caching for high frame rates without sacrificing visual quality.
   - Configurable **Resolution Scale** (`1.0x 480p` / `1.5x 720p` / `2.0x 960p`), **Anisotropic 8x Filtering**, **Frame Rate Cap** (`60` / `30 FPS`), and **Balanced Peripheral Motion Blur**.
 - **Xbox DirectSound & XACT Software Mixer (`sdk/runtime/xdk/dsound.cpp`)**
-  - Full HLE DirectSound buffer and stream mixer on Apple Audio Queue Services (`48 kHz` stereo float) with Xbox ADPCM/PCM decoding, 3D surround-to-stereo downmix, submix pitch bending (engine RPM), envelopes, and clean async `FlushEx` stream lifecycles.
+  - Full HLE DirectSound buffer and stream mixer on Apple Audio Queue Services (`48 kHz` stereo float) with Xbox ADPCM/PCM decoding, 3D surround + LFE/I3DL2 stereo downmix for full-impact collisions, submix pitch bending (engine RPM), envelopes, underrun-safe music streaming, and clean async `FlushEx` stream lifecycles.
 - **Pre-Launch Setup, Direct ISO Support & File Integrity Screen (`ios-app/ViewController.mm`)**
   - Supports loading **direct Xbox `.iso` / `.xiso` disc images** (both full Redump ISOs and XISOs — **no PC or extraction required**) as well as extracted `default.xbe` folders.
   - Automatically creates `MC3 Remix/save/` and a helper note on first launch so **`Files → On My iPhone → MC3 Remix`** appears immediately in the iOS Files app.
