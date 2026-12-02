@@ -92,6 +92,7 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
 
 ### Known Notes
 - **First-time shader compilation:** The first time a new city, vehicle shader, or visual effect appears in a session, Apple Metal compiles its MSL pipeline state on demand, which can cause brief one-time micro-stutters before smoothing out to 50–60 FPS.
+- **iOS Files folder & updating builds:** Open `MC3 Remix` at least once after installation so iOS creates and exposes `On My iPhone → MC3 Remix`. When updating to a newer IPA, install over the existing app (using the same bundle ID) to keep your `save/` folder and `.iso` intact.
 - **Imported Xbox saves:** Retail Xbox saves downloaded from the internet must be re-signed for the runtime's zeroed `XboxSignatureKey` (`HMAC-SHA1` over the trailing 20 bytes of `.mc3Remix` files) to avoid a *"damaged game"* message.
 
 ---
