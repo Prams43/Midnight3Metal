@@ -1046,6 +1046,9 @@ public:
         }
 
         const bool use_translated = (active_vs != nil && active_fs != nil);
+        // The untranslated passthrough shader would write opaque white into the neon light volume's alpha
+        // counter (the saturated white oval); drop the draw instead when its signed shader failed to build.
+        if (!use_translated && signed_op) return;
         if (!use_translated) {
             active_vs = vs_func_;
             active_fs = fs_func_;
@@ -1735,8 +1738,8 @@ private:
             dc.texsize[t][1] = tex_dims[t][1];
             if (stage_is_rt[t] && stage_rt_pw[t] > 0 && stage_rt_ph[t] > 0) {
                 // NV2A samples pixels at integer positions while Metal/D3D12 sample half a pixel on.
-                dc.texsize[t][2] = -0.5f / float(stage_rt_pw[t]);
-                dc.texsize[t][3] = -0.5f / float(stage_rt_ph[t]);
+                dc.texsize[t][2] = -0.5f / std::max(tex_dims[t][0], 1.0f);
+                dc.texsize[t][3] = -0.5f / std::max(tex_dims[t][1], 1.0f);
             }
             const auto& ts = s.tss[size_t(t)];
             dc.bump[t][0] = f32(ts[kTssBumpEnvMat00]);
@@ -2032,6 +2035,8 @@ private:
         MTLClearColor clear_color = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
         bool drawn = false;
         uint64_t drawn_epoch = 0;
+        uint64_t mem_sig = 0;  // guest memory signature at creation / after the last real CPU write
+        bool mem_sig_valid = false;
     };
 
     struct DepthTarget {
@@ -2078,8 +2083,41 @@ private:
             ct.pending_clear = true;
             ct.clear_color = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             ct.drawn = false;
+            ct.mem_sig_valid = false;
+            const uint32_t bytes = w * h * 4u;
+            if (rt_va && bytes >= 64 && mem::IsCommitted(rt_va) && mem::IsCommitted(rt_va + bytes - 1)) {
+                ct.mem_sig = MemSig(static_cast<const uint8_t*>(kernel::HostPtr(rt_va)), bytes);
+                ct.mem_sig_valid = true;
+            }
         }
         return ct;
+    }
+
+    // The title's own D3D calls (BlockOnResource, Lock, BlockUntilNotBusy) bump a surface's dirty epoch even when
+    // the CPU wrote nothing; the GPU never writes guest memory here, so a render target is still the GPU's
+    // picture unless the bytes in guest memory really changed. Mirrors d3d12.cpp LatchCpuWrite ("a lock alone
+    // proves nothing"). Without it every render target the title touched before sampling (the 320x240 neon
+    // volume mask, reflection maps) fell back to empty guest memory.
+    bool ColorTargetIsCurrent(ColorTarget& ct, uint32_t data_va) {
+        const uint64_t e = DirtyEpoch(data_va);
+        if (ct.drawn_epoch == e) return true;
+        const uint32_t bytes = ct.w * ct.h * 4u;
+        if (ct.mem_sig_valid && bytes >= 64 && mem::IsCommitted(data_va) && mem::IsCommitted(data_va + bytes - 1)) {
+            const uint64_t sig = MemSig(static_cast<const uint8_t*>(kernel::HostPtr(data_va)), bytes);
+            if (sig == ct.mem_sig) {
+                ct.drawn_epoch = e;
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    LOGR("metal: render target %08X (%ux%u) kept after a title lock/block with unchanged memory",
+                         data_va, ct.w, ct.h);
+                }
+                return true;
+            }
+            ct.mem_sig = sig;  // a real CPU write: sampled from memory until drawn into again
+            ct.drawn = false;
+        }
+        return false;
     }
 
     static uint64_t DepthKey(uint32_t zs_va, uint32_t w, uint32_t h) {
@@ -2545,7 +2583,7 @@ private:
             const uint64_t rkey = DepthKey(d.data, d.width, d.height);
             if (auto it = color_rts_.find(rkey);
                 it != color_rts_.end() && it->second.tex && it->second.drawn &&
-                it->second.drawn_epoch == DirtyEpoch(d.data)) {
+                ColorTargetIsCurrent(it->second, d.data)) {
                 if (out_is_rt) *out_is_rt = true;
                 if (it->second.pending_clear) FlushColorClear(it->second);
                 if (rkey == current_rt_key) {
