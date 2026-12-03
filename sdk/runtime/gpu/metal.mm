@@ -618,7 +618,7 @@ public:
                     ct.pending_clear = true;
                     ct.drawn = true;
                     ct.drawn_epoch = DirtyEpoch(rt_va);
-                    last_rt_va_ = rt_va;
+                    last_rt_key_ = DepthKey(rt_va, w, h);
                     if (encoder_ && active_color_tex_ == ct.tex) EndEncoder();
                 } else {
                     // Masked channel clear (e.g. MC3 minimap alpha-only 0x80) or sub-rect clear:
@@ -731,7 +731,6 @@ public:
         // as color surfaces; intercept it before DrawImpl so car underglow neon light volumes
         // depth-test against real scene geometry instead of an empty depth buffer.
         if (DepthCopy(s)) return;
-        if (IsDepthSurface(s.rt)) return;
         DrawImpl(s, prim, start, count, indices);
     }
 
@@ -838,12 +837,27 @@ public:
             }
         }
 
-        const uint32_t rt_va = s.rt.header ? mem::VirtualFromPhysical(s.rt.data) : 0u;
-        const uint32_t zs_va = s.zs.header ? mem::VirtualFromPhysical(s.zs.data) : 0u;
+        const bool depth_only = !s.rt.header || IsDepthSurface(s.rt);
+        const uint32_t rt_va = depth_only ? 0u : mem::VirtualFromPhysical(s.rt.data);
+        uint32_t zs_va = s.zs.header ? mem::VirtualFromPhysical(s.zs.data)
+                       : IsDepthSurface(s.rt) ? mem::VirtualFromPhysical(s.rt.data) : 0u;
         uint32_t target_w = 0, target_h = 0;
-        if (s.rt.header) SurfaceSize(s.rt, target_w, target_h);
+        if (!depth_only && s.rt.header) SurfaceSize(s.rt, target_w, target_h);
+        else if (s.zs.header) SurfaceSize(s.zs, target_w, target_h);
+        else if (s.rt.header) SurfaceSize(s.rt, target_w, target_h);
         if (!target_w) target_w = guest_width_;
         if (!target_h) target_h = guest_height_;
+
+        bool zs_valid = (zs_va != 0);
+        if (!depth_only && zs_valid && s.zs.header) {
+            uint32_t zsw = 0, zsh = 0;
+            SurfaceSize(s.zs, zsw, zsh);
+            if (zsw && zsh && (zsw != target_w || zsh != target_h)) {
+                zs_va = 0u;
+                zs_valid = false;
+            }
+        }
+        const uint64_t current_rt_key = rt_va ? DepthKey(rt_va, target_w, target_h) : 0ull;
 
         // Resolve textures & TexInfo for all 4 stages
         const bool use_aniso = g_aniso_enabled.load(std::memory_order_relaxed) && !a.pretransformed;
@@ -858,8 +872,9 @@ public:
             if (s.textures[t]) {
                 TextureDesc td{};
                 bool is_rt = false;
+                uint8_t shadow_kind = 0;
                 const uint32_t simple_pal = s.simple[(0x1B20 + uint32_t(t) * 0x40) / 4];
-                id<MTLTexture> mt = ResolveTexture(s.textures[t], s.palettes[t], simple_pal, rt_va, &td, &is_rt);
+                id<MTLTexture> mt = ResolveTexture(s.textures[t], s.palettes[t], simple_pal, current_rt_key, &td, &is_rt, &shadow_kind);
                 if (mt) {
                     stage_tex[t] = mt;
                     stage_is_rt[t] = is_rt;
@@ -873,16 +888,20 @@ public:
                                      : (mt.textureType == MTLTextureType3D)   ? kTex3D
                                      : kTex2D;
                     tex_info[t].rect = td.linear ? 1 : 0;
+                    tex_info[t].shadow = shadow_kind;
                     tex_dims[t][0] = td.width ? float(td.width) : 1.0f;
                     tex_dims[t][1] = td.height ? float(td.height) : 1.0f;
-                    const uint32_t addr_u = s.tss[size_t(t)][kTssAddressU];
-                    const uint32_t addr_v = s.tss[size_t(t)][kTssAddressV];
-                    const bool want_wrap = !td.linear && (addr_u == 1 || addr_v == 1);
-                    const bool stage_aniso = use_aniso && !is_rt && tex_info[t].kind == kTex2D && !td.linear;
-                    if (want_wrap) {
-                        stage_smp[t] = (stage_aniso && aniso_wrap_sampler_) ? aniso_wrap_sampler_ : wrap_sampler_;
+                    const uint32_t min_f = s.tss[size_t(t)][kTssMinFilter];
+                    const uint32_t mag_f = s.tss[size_t(t)][kTssMagFilter];
+                    const bool want_lin = (min_f == 0 || min_f >= 2) || (mag_f == 0 || mag_f >= 2);
+                    if (shadow_kind) {
+                        stage_smp[t] = GetShadowSampler(s.rs[kRsShadowFunc], want_lin);
                     } else {
-                        stage_smp[t] = (stage_aniso && aniso_sampler_) ? aniso_sampler_ : sampler_;
+                        const uint32_t addr_u = td.linear ? (s.tss[size_t(t)][kTssAddressU] == 4 ? 4u : 3u) : s.tss[size_t(t)][kTssAddressU];
+                        const uint32_t addr_v = td.linear ? (s.tss[size_t(t)][kTssAddressV] == 4 ? 4u : 3u) : s.tss[size_t(t)][kTssAddressV];
+                        const uint32_t border = s.tss[size_t(t)][kTssBorderColor];
+                        const bool stage_aniso = use_aniso && !is_rt && tex_info[t].kind == kTex2D && !td.linear && want_lin;
+                        stage_smp[t] = GetStageSampler(addr_u, addr_v, want_lin, stage_aniso, border);
                     }
                 }
             }
@@ -942,8 +961,11 @@ public:
                     bound_smp_[0] = sampler_;
                     [encoder_ setFragmentBytes:&strength length:sizeof(strength) atIndex:0];
                     [encoder_ drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                    if (active_ct_) active_ct_->drawn = true;
-                    last_rt_va_ = rt_va;
+                    if (active_ct_) {
+                        active_ct_->drawn = true;
+                        active_ct_->drawn_epoch = DirtyEpoch(rt_va);
+                    }
+                    if (rt_va) last_rt_key_ = current_rt_key;
                 }
                 return;
             }
@@ -1103,13 +1125,13 @@ public:
             if (mm.active && mm.hidden) return;
         }
 
-        const bool z_en = s.rs[kRsZEnable] != 0;
-        const bool z_wr = s.simple[kMZWriteEnable / 4] != 0;
+        const bool z_en = zs_valid && (s.rs[kRsZEnable] != 0);
+        const bool z_wr = zs_valid && (s.simple[kMZWriteEnable / 4] != 0);
         const uint32_t z_fn = s.simple[kMZFunc / 4];
 
         // Track main 3D scene target & inject real-time car headlight beams right after opaque
         // geometry (before blended decals/smoke/glass/HUD), matching d3d12.cpp ShadowBeforeDraw.
-        if (!a.pretransformed && target_w == guest_width_ && target_h == guest_height_) {
+        if (!depth_only && !a.pretransformed && target_w == guest_width_ && target_h == guest_height_) {
             const bool tests = z_en && (z_wr || (z_fn != 0x207u && z_fn != 8u));
             if (z_en && z_wr && zs_va != 0) {
                 scene_rt_va_ = rt_va;
@@ -1130,8 +1152,11 @@ public:
         }
 
         if (!EnsureEncoderFor(rt_va, zs_va, target_w, target_h)) return;
-        if (active_ct_) active_ct_->drawn = true;
-        last_rt_va_ = rt_va;
+        if (active_ct_ && !depth_only) {
+            active_ct_->drawn = true;
+            active_ct_->drawn_epoch = DirtyEpoch(rt_va);
+            last_rt_key_ = current_rt_key;
+        }
 
         const uint32_t phys_w = active_ct_ ? active_ct_->phys_w : target_w;
         const uint32_t phys_h = active_ct_ ? active_ct_->phys_h : target_h;
@@ -1171,15 +1196,15 @@ public:
         }
 
         const uint32_t cw_raw = s.simple[kMColorWriteEnable / 4];
-        const MTLColorWriteMask write_mask = s.rt.header
-            ? ToMetalWriteMask(cw_raw)
-            : MTLColorWriteMaskAll;
+        const MTLColorWriteMask write_mask = depth_only
+            ? MTLColorWriteMaskNone
+            : ToMetalWriteMask(cw_raw);
         const uint16_t vd_regs = direct_packed_vb ? a.regs : 0xFFFFu;
         id<MTLRenderPipelineState> pso = GetPipeline(vs_hash, ps_hash, active_vs, active_fs,
                                                      blend_on, src_b, dst_b, eff_blend_op, write_mask, vd_regs);
         if (!pso) return;
 
-        const bool st_en = s.rs[kRsStencilEnable] != 0;
+        const bool st_en = zs_valid && (s.rs[kRsStencilEnable] != 0);
         id<MTLDepthStencilState> dss = GetDepthStencil(
             z_en, z_wr, z_fn, st_en,
             st_en ? s.simple[kMStencilFunc / 4] : 0u,
@@ -1388,6 +1413,12 @@ public:
         // Pass 1 handled non-negative signed bytes [0..127]; Pass 2 handles negative bytes [128..255]
         // with the opposite blend equation (used by MC3's 320x240 car light volume alpha stencil).
         if (signed_op && use_translated) {
+            static bool logged_signed = false;
+            if (!logged_signed) {
+                logged_signed = true;
+                LOGR("metal: SignedBlend op=%X rt=%08X (%ux%u) zs=%08X cw=%X z=%d/%d/%X cull=%X",
+                     signed_op, rt_va, target_w, target_h, zs_va, cw_raw, int(z_en), int(z_wr), z_fn, s.rs[kRsCullMode]);
+            }
             pk.signed_half = 2;
             const uint64_t ps_hash2 = Hash(&pk, sizeof(pk));
             id<MTLFunction> fs2 = nil;
@@ -1417,7 +1448,11 @@ public:
         const uint32_t dst_va = mem::VirtualFromPhysical(dst.data);
         if (!src_va || !dst_va || src_va == dst_va) return;
         @autoreleasepool {
-            auto src_it = color_rts_.find(src_va);
+            uint32_t sw = 0, sh = 0;
+            SurfaceSize(src, sw, sh);
+            if (!sw) sw = guest_width_;
+            if (!sh) sh = guest_height_;
+            auto src_it = color_rts_.find(DepthKey(src_va, sw, sh));
             if (src_it != color_rts_.end() && src_it->second.tex && src_it->second.drawn) {
                 if (src_it->second.pending_clear) FlushColorClear(src_it->second);
                 uint32_t dw = 0, dh = 0;
@@ -1471,16 +1506,21 @@ public:
         if (!layer_ || !queue_) return;
         @autoreleasepool {
             const uint32_t front_va = front.data ? mem::VirtualFromPhysical(front.data) : 0u;
+            uint32_t fw = 0, fh = 0;
+            if (front.header) SurfaceSize(front, fw, fh);
+            if (!fw) fw = guest_width_;
+            if (!fh) fh = guest_height_;
+            const uint64_t front_key = front_va ? DepthKey(front_va, fw, fh) : 0ull;
             if (beam_done_frame_ != frame_id_ && scene_has_cars_ && scene_rt_va_ != 0 &&
-                (scene_rt_va_ == front_va || scene_rt_va_ == last_rt_va_)) {
+                (scene_rt_va_ == front_va || DepthKey(scene_rt_va_, scene_w_, scene_h_) == last_rt_key_)) {
                 ApplyHeadlightBeams();
             }
             EndEncoder();
             id<MTLTexture> src_tex = nil;
-            if (auto it = color_rts_.find(front_va); it != color_rts_.end() && it->second.tex && it->second.drawn) {
+            if (auto it = color_rts_.find(front_key); it != color_rts_.end() && it->second.tex && it->second.drawn) {
                 if (it->second.pending_clear) FlushColorClear(it->second);
                 src_tex = it->second.tex;
-            } else if (auto it2 = color_rts_.find(last_rt_va_); it2 != color_rts_.end() && it2->second.tex && it2->second.drawn) {
+            } else if (auto it2 = color_rts_.find(last_rt_key_); it2 != color_rts_.end() && it2->second.tex && it2->second.drawn) {
                 if (it2->second.pending_clear) FlushColorClear(it2->second);
                 src_tex = it2->second.tex;
             }
@@ -2020,7 +2060,9 @@ private:
         if (!h) h = guest_height_;
         uint32_t pw = w, ph = h;
         PhysicalTargetSize(w, h, pw, ph);
-        auto& ct = color_rts_[rt_va];
+        const uint64_t key = DepthKey(rt_va, w, h);
+        auto& ct = color_rts_[key];
+        if (rt_va != 0) color_rt_vas_.insert(rt_va);
         if (!ct.tex || ct.w != w || ct.h != h || ct.phys_w != pw || ct.phys_h != ph) {
             MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                           width:pw
@@ -2102,7 +2144,6 @@ private:
             d.cube || d.depth != 1 || !d.data) {
             return false;
         }
-        if (color_rts_.find(d.data) != color_rts_.end()) return false;
         const uint64_t src_key = DepthKey(d.data, d.width, d.height);
         auto si = depth_rts_.find(src_key);
         if (si == depth_rts_.end() || !si->second.tex) return false;
@@ -2111,18 +2152,28 @@ private:
         SurfaceSize(s.rt, gw, gh);
         if (!gw || !gh) return false;
         const uint32_t dst_va = mem::VirtualFromPhysical(s.rt.data);
-        if (!dst_va || color_rts_.find(dst_va) != color_rts_.end()) return false;
+        if (!dst_va) return false;
         const uint64_t dst_key = DepthKey(dst_va, gw, gh);
         auto di = depth_rts_.find(dst_key);
         if (di == depth_rts_.end()) {
-            // Handle frame-1 640x480 -> 320x240 depth downsample before dst has been cleared/bound as ZS.
-            if (dst_key == src_key || gw * 2 != d.width || gh * 2 != d.height) return false;
+            // Handle frame-1 640x480 -> 320x240 depth downsample before dst has been cleared/bound as ZS,
+            // while never mistaking an existing color RT for a depth buffer.
+            if (dst_key == src_key || gw * 2 != d.width || gh * 2 != d.height ||
+                color_rt_vas_.find(dst_va) != color_rt_vas_.end()) {
+                return false;
+            }
             EnsureDepthTarget(dst_va, gw, gh);
             di = depth_rts_.find(dst_key);
             si = depth_rts_.find(src_key);
         }
         if (di == depth_rts_.end() || si == depth_rts_.end() || di == si || !di->second.tex || !depth_copy_pso_) {
             return false;
+        }
+
+        static bool logged_dc = false;
+        if (!logged_dc) {
+            logged_dc = true;
+            LOGR("metal: DepthCopy %08X (%ux%u) -> %08X (%ux%u)", d.data, d.width, d.height, dst_va, gw, gh);
         }
 
         DepthTarget& src = si->second;
@@ -2162,7 +2213,7 @@ private:
             : 0u;
         if (!total_cars) return;
 
-        auto ct_it = color_rts_.find(scene_rt_va_);
+        auto ct_it = color_rts_.find(DepthKey(scene_rt_va_, scene_w_, scene_h_));
         if (ct_it == color_rts_.end() || !ct_it->second.tex) return;
         const uint64_t dt_key = (uint64_t(scene_zs_va_) << 32) |
                                 (uint64_t(scene_w_ & 0xFFFFu) << 16) | uint64_t(scene_h_ & 0xFFFFu);
@@ -2416,22 +2467,88 @@ private:
         return feedback_tex_;
     }
 
+    static MTLSamplerAddressMode ToMetalAddress(uint32_t v, uint32_t border_color) {
+        switch (v) {
+        case 2: return MTLSamplerAddressModeMirrorRepeat;
+        case 3:
+        case 5: return MTLSamplerAddressModeClampToEdge;
+        case 4: return (border_color == 0u) ? MTLSamplerAddressModeClampToZero : MTLSamplerAddressModeClampToEdge;
+        default: return MTLSamplerAddressModeRepeat;
+        }
+    }
+
+    id<MTLSamplerState> GetStageSampler(uint32_t addr_u, uint32_t addr_v, bool linear, bool aniso, uint32_t border) {
+        const MTLSamplerAddressMode au = ToMetalAddress(addr_u, border);
+        const MTLSamplerAddressMode av = ToMetalAddress(addr_v, border);
+        if (linear && au == av) {
+            if (au == MTLSamplerAddressModeClampToEdge) return (aniso && aniso_sampler_) ? aniso_sampler_ : sampler_;
+            if (au == MTLSamplerAddressModeRepeat) return (aniso && aniso_wrap_sampler_) ? aniso_wrap_sampler_ : wrap_sampler_;
+        }
+        const uint32_t key = (uint32_t(au) & 7u) | ((uint32_t(av) & 7u) << 3) |
+                             (linear ? 0x40u : 0u) | (aniso ? 0x80u : 0u);
+        if (auto it = stage_samplers_.find(key); it != stage_samplers_.end()) return it->second;
+        MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
+        sd.minFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.magFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.sAddressMode = au;
+        sd.tAddressMode = av;
+        if (aniso) sd.maxAnisotropy = 8;
+        id<MTLSamplerState> smp = [device_ newSamplerStateWithDescriptor:sd];
+        stage_samplers_[key] = smp ? smp : sampler_;
+        return stage_samplers_[key];
+    }
+
+    id<MTLSamplerState> GetShadowSampler(uint32_t shadow_func, bool linear) {
+        // NV2A tests texel OP ref; Metal/D3D12 sample_compare tests ref OP texel (swapped).
+        static const uint8_t kSwap[8] = {0, 4, 2, 6, 1, 5, 3, 7};
+        const uint32_t cmp_idx = kSwap[CmpIndex(shadow_func) & 7u];
+        const uint32_t key = (cmp_idx & 7u) | (linear ? 8u : 0u);
+        if (auto it = shadow_samplers_.find(key); it != shadow_samplers_.end()) return it->second;
+        MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
+        sd.minFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.magFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.compareFunction = ToMetalCompare(cmp_idx + 1u);
+        id<MTLSamplerState> smp = [device_ newSamplerStateWithDescriptor:sd];
+        shadow_samplers_[key] = smp ? smp : sampler_;
+        return shadow_samplers_[key];
+    }
+
     id<MTLTexture> ResolveTexture(uint32_t header_va, uint32_t palette_va, uint32_t simple_palette,
-                                  uint32_t current_rt_va, TextureDesc* out_desc = nullptr, bool* out_is_rt = nullptr) {
+                                  uint64_t current_rt_key, TextureDesc* out_desc = nullptr,
+                                  bool* out_is_rt = nullptr, uint8_t* out_shadow = nullptr) {
         TextureDesc d;
         if (!Describe(header_va, d) || !d.data || !d.width || !d.height) return nil;
         if (out_desc) *out_desc = d;
         if (out_is_rt) *out_is_rt = false;
+        if (out_shadow) *out_shadow = 0;
         const auto& fi = Format(d.format);
         const bool is_bc = (fi.host == gpu::Host::BC1 || fi.host == gpu::Host::BC2 || fi.host == gpu::Host::BC3);
-        if (!is_bc && !d.cube && d.depth <= 1 && d.format != 0x24 && d.format != 0x25 && d.format != 0x0B) {
-            if (auto it = color_rts_.find(d.data);
+        if (fi.depth && !d.cube && d.depth <= 1) {
+            if (auto it = depth_rts_.find(DepthKey(d.data, d.width, d.height));
+                it != depth_rts_.end() && it->second.tex) {
+                if (it->second.pending_clear) FlushDepthClear(it->second);
+                if (encoder_ && active_depth_tex_ == it->second.tex) EndEncoder();
+                if (out_is_rt) *out_is_rt = true;
+                const uint8_t sk = (d.format == 0x2Cu || d.format == 0x30u) ? 2u : 1u;
+                if (out_shadow) *out_shadow = sk;
+                static bool logged_ds = false;
+                if (!logged_ds) {
+                    logged_ds = true;
+                    LOGR("metal: DepthTexSample %08X (%ux%u) fmt=%X shadow=%u", d.data, d.width, d.height, d.format, unsigned(sk));
+                }
+                return it->second.tex;
+            }
+        }
+        if (!fi.depth && !is_bc && !d.cube && d.depth <= 1 && d.format != 0x24 && d.format != 0x25 && d.format != 0x0B) {
+            const uint64_t rkey = DepthKey(d.data, d.width, d.height);
+            if (auto it = color_rts_.find(rkey);
                 it != color_rts_.end() && it->second.tex && it->second.drawn &&
-                it->second.w == d.width && it->second.h == d.height &&
                 it->second.drawn_epoch == DirtyEpoch(d.data)) {
                 if (out_is_rt) *out_is_rt = true;
                 if (it->second.pending_clear) FlushColorClear(it->second);
-                if (d.data == current_rt_va) {
+                if (rkey == current_rt_key) {
                     return CopyToFeedback(it->second.tex);
                 }
                 if (encoder_ && active_color_tex_ == it->second.tex) {
@@ -2627,6 +2744,7 @@ private:
         if (encoder_ && active_color_tex_ == ct.tex && active_depth_tex_ == dt.tex &&
             !ct.pending_clear && !dt.pending_clear && !dt.pending_stencil_clear) {
             active_ct_ = &ct;
+            if (rt_va != 0) ct.drawn_epoch = DirtyEpoch(rt_va);
             return true;
         }
         EndEncoder();
@@ -2669,10 +2787,13 @@ private:
 
     uint32_t guest_width_ = 640;
     uint32_t guest_height_ = 480;
-    uint32_t last_rt_va_ = 0;
-    std::unordered_map<uint32_t, ColorTarget> color_rts_;
+    uint64_t last_rt_key_ = 0;
+    std::unordered_map<uint64_t, ColorTarget> color_rts_;
+    std::unordered_set<uint32_t> color_rt_vas_;
     std::unordered_map<uint64_t, DepthTarget> depth_rts_;
     std::unordered_map<uint64_t, DepthTarget> scratch_depth_rts_;
+    std::unordered_map<uint32_t, id<MTLSamplerState>> stage_samplers_;
+    std::unordered_map<uint32_t, id<MTLSamplerState>> shadow_samplers_;
     CAMetalLayer* layer_ = nil;
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> queue_ = nil;

@@ -88,6 +88,9 @@ constexpr std::array<ControlSpec, 13> kMenuControls{{
 constexpr CGFloat kStickX = 0.120;
 constexpr CGFloat kStickY = 0.745;
 constexpr CGFloat kStickDiameter = 122.0;
+constexpr CGFloat kRightStickX = 0.605;
+constexpr CGFloat kRightStickY = 0.785;
+constexpr CGFloat kRightStickDiameter = 88.0;
 constexpr CGFloat kKnobRatio = 52.0 / 122.0;
 constexpr CGFloat kStickDeadzone = 0.05;
 
@@ -208,14 +211,21 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
 @end
 
 @interface MC3AnalogStickView : UIView
+@property (nonatomic, assign) BOOL isRightStick;
 - (void)resetStick;
 @end
 
 @implementation MC3AnalogStickView {
     UIImageView* _ringImageView;
     UIImageView* _knobImageView;
+    UILabel* _badgeLabel;
     UITouch* _activeTouch;
     BOOL _hasImages;
+}
+
+- (void)setIsRightStick:(BOOL)isRightStick {
+    _isRightStick = isRightStick;
+    _badgeLabel.hidden = !isRightStick;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -254,6 +264,16 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
         _knobImageView.layer.borderColor = UIColor.whiteColor.CGColor;
     }
     [self addSubview:_knobImageView];
+
+    _badgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    _badgeLabel.text = @"R";
+    _badgeLabel.textAlignment = NSTextAlignmentCenter;
+    _badgeLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightHeavy];
+    _badgeLabel.textColor = [UIColor colorWithRed:0.10 green:0.14 blue:0.20 alpha:0.85];
+    _badgeLabel.userInteractionEnabled = NO;
+    _badgeLabel.hidden = YES;
+    [_knobImageView addSubview:_badgeLabel];
+
     [self layoutSubviews];
     return self;
 }
@@ -265,6 +285,8 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     self.layer.cornerRadius = d * 0.5;
     _ringImageView.frame = self.bounds;
     _knobImageView.bounds = CGRectMake(0, 0, knobD, knobD);
+    _badgeLabel.frame = _knobImageView.bounds;
+    _badgeLabel.font = [UIFont systemFontOfSize:MAX(10.0, knobD * 0.34) weight:UIFontWeightHeavy];
     if (!_hasImages) _knobImageView.layer.cornerRadius = knobD * 0.5;
     if (!_activeTouch) {
         _knobImageView.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
@@ -290,14 +312,22 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     CGFloat ny = -dy / maxRadius;
     if (std::fabs(nx) < kStickDeadzone) nx = 0.0;
     if (std::fabs(ny) < kStickDeadzone) ny = 0.0;
-    input::SetVirtualLeftStick(static_cast<float>(nx), static_cast<float>(ny));
+    if (_isRightStick) {
+        input::SetVirtualRightStick(static_cast<float>(nx), static_cast<float>(ny));
+    } else {
+        input::SetVirtualLeftStick(static_cast<float>(nx), static_cast<float>(ny));
+    }
 }
 
 - (void)resetStick {
     _activeTouch = nil;
     _knobImageView.center = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
     _knobImageView.alpha = 1.0;
-    input::SetVirtualLeftStick(0.0f, 0.0f);
+    if (_isRightStick) {
+        input::SetVirtualRightStick(0.0f, 0.0f);
+    } else {
+        input::SetVirtualLeftStick(0.0f, 0.0f);
+    }
 }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
@@ -398,6 +428,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     UIView* _drivingContainer;
     UIView* _menuContainer;
     MC3AnalogStickView* _stickView;
+    MC3AnalogStickView* _rightStickView;
     std::array<UIButton*, kDrivingControls.size()> _drivingButtons;
     std::array<UIButton*, kSteerArrowControls.size()> _steerArrowButtons;
     std::array<UIButton*, kMenuControls.size()> _menuButtons;
@@ -738,12 +769,20 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
                                    style:ButtonStyle::Neutral hasIcon:NO
                                isDriving:NO isMenu:NO isGlobal:YES isButton:NO isFps:NO isMinimap:YES];
 
-    // Driving controls: glossy analog steering stick + optional steer arrows + glossy pedals/actions
+    // Driving controls: glossy analog steering stick + right analog stick + optional steer arrows + glossy pedals/actions
     _stickView = [[MC3AnalogStickView alloc] initWithFrame:CGRectMake(0, 0, kStickDiameter, kStickDiameter)];
     _stickView.autoresizingMask = UIViewAutoresizingNone;
     [_drivingContainer addSubview:_stickView];
     [self registerItemKey:@"drv_stick" displayName:@"STEER STICK" view:_stickView
                         x:kStickX y:kStickY baseW:kStickDiameter baseH:kStickDiameter baseRadius:0.0
+                    style:ButtonStyle::Neutral hasIcon:YES isDriving:YES isMenu:NO isGlobal:NO isButton:NO isFps:NO isMinimap:NO];
+
+    _rightStickView = [[MC3AnalogStickView alloc] initWithFrame:CGRectMake(0, 0, kRightStickDiameter, kRightStickDiameter)];
+    _rightStickView.isRightStick = YES;
+    _rightStickView.autoresizingMask = UIViewAutoresizingNone;
+    [_drivingContainer addSubview:_rightStickView];
+    [self registerItemKey:@"drv_rstick" displayName:@"RIGHT STICK" view:_rightStickView
+                        x:kRightStickX y:kRightStickY baseW:kRightStickDiameter baseH:kRightStickDiameter baseRadius:0.0
                     style:ButtonStyle::Neutral hasIcon:YES isDriving:YES isMenu:NO isGlobal:NO isButton:NO isFps:NO isMinimap:NO];
 
     for (size_t i = 0; i < kSteerArrowControls.size(); ++i) {
@@ -1440,6 +1479,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
 
 - (void)releaseAllControls {
     [_stickView resetStick];
+    [_rightStickView resetStick];
     [self resetGarageCameraDrag];
     for (size_t i = 0; i < static_cast<size_t>(VirtualControl::Count); ++i) {
         input::SetVirtualControl(static_cast<VirtualControl>(i), false);
