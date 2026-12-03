@@ -30,6 +30,33 @@ std::string FixVectorZeroInit(std::string s) {
     return s;
 }
 
+// Convert C-style `(float3)dot(...)` / `(float4)dot(...)` scalar-to-vector casts emitted by
+// shaders.cpp's combiner dot/mux stages into MSL constructor syntax `float3(dot(...))`.
+void FixCStyleVecDotCasts(std::string& s) {
+    static const char* kTypes[] = {"float2", "float3", "float4"};
+    for (const char* t : kTypes) {
+        const std::string needle = std::string("(") + t + ")dot(";
+        size_t pos = 0;
+        while ((pos = s.find(needle, pos)) != std::string::npos) {
+            const size_t dot_open = pos + needle.size() - 1;  // '(' of dot(
+            int depth = 1;
+            size_t end = dot_open + 1;
+            while (end < s.size() && depth > 0) {
+                if (s[end] == '(') ++depth;
+                else if (s[end] == ')') --depth;
+                ++end;
+            }
+            if (depth == 0) {
+                s.insert(end, ")");
+                s.replace(pos, needle.size(), std::string(t) + "(dot(");
+                pos = end + 1;
+            } else {
+                pos += needle.size();
+            }
+        }
+    }
+}
+
 std::string CommonHlslToMslFixes(std::string s) {
     // Precompiled static regexes (constructing 35+ std::regex per shader caused 100-230ms hitches on iOS).
     static const std::regex re_cb_vc(R"(cbuffer\s+VC\s*:\s*register\(b0\)\s*\{[^}]*\}\s*;)");
@@ -72,8 +99,9 @@ std::string CommonHlslToMslFixes(std::string s) {
     ReplaceAll(s, "ddx(", "dfdx(");
     ReplaceAll(s, "ddy(", "dfdy(");
 
-    // `(float4)(a < b)` -> `float4(a < b)` and `(float)(...)` -> `float(...)`
+    // `(float4)(a < b)` -> `float4(a < b)`, `(float)(...)` -> `float(...)`, and `(float3)dot(...)` -> `float3(dot(...))`
     s = std::regex_replace(s, re_float_cast, "float$1(");
+    FixCStyleVecDotCasts(s);
 
     // Fix `mac_mul`: in MSL `(a == 0 || b == 0)` on float4 is invalid; use select
     ReplaceAll(s,

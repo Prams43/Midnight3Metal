@@ -546,7 +546,7 @@ public:
         if (!clear_c && !clear_z && !clear_s) return;
         @autoreleasepool {
             const uint32_t rt_va = s.rt.header ? mem::VirtualFromPhysical(s.rt.data) : 0u;
-            const uint32_t zs_va = s.zs.header ? mem::VirtualFromPhysical(s.zs.data) : rt_va;
+            const uint32_t zs_va = s.zs.header ? mem::VirtualFromPhysical(s.zs.data) : 0u;
             uint32_t w = 0, h = 0;
             if (s.rt.header) SurfaceSize(s.rt, w, h);
             else if (s.zs.header) SurfaceSize(s.zs, w, h);
@@ -624,7 +624,7 @@ public:
                     // Masked channel clear (e.g. MC3 minimap alpha-only 0x80) or sub-rect clear:
                     // preserve existing contents outside the mask/rects instead of wiping the whole screen!
                     if (ct.pending_clear) FlushColorClear(ct);
-                    const bool also_z = clear_z && !full_rect;
+                    const bool also_z = clear_z && zs_va != 0 && !full_rect;
                     id<MTLRenderPipelineState> pso = GetClearPipeline(mask, also_z);
                     if (pso && ct.tex) {
                         EndEncoder();
@@ -670,14 +670,14 @@ public:
                 }
             }
 
-            if (clear_s) {
+            if (clear_s && zs_va != 0) {
                 auto& dt = EnsureDepthTarget(zs_va, w, h);
                 dt.clear_stencil = stencil & 0xFFu;
                 dt.pending_stencil_clear = true;
                 if (encoder_ && active_depth_tex_ == dt.tex) EndEncoder();
             }
 
-            if (clear_z && !handled_z) {
+            if (clear_z && zs_va != 0 && !handled_z) {
                 auto& dt = EnsureDepthTarget(zs_va, w, h);
                 if (full_rect) {
                     dt.clear_depth = double(depth_z);
@@ -839,7 +839,7 @@ public:
         }
 
         const uint32_t rt_va = s.rt.header ? mem::VirtualFromPhysical(s.rt.data) : 0u;
-        const uint32_t zs_va = s.zs.header ? mem::VirtualFromPhysical(s.zs.data) : rt_va;
+        const uint32_t zs_va = s.zs.header ? mem::VirtualFromPhysical(s.zs.data) : 0u;
         uint32_t target_w = 0, target_h = 0;
         if (s.rt.header) SurfaceSize(s.rt, target_w, target_h);
         if (!target_w) target_w = guest_width_;
@@ -1111,7 +1111,7 @@ public:
         // geometry (before blended decals/smoke/glass/HUD), matching d3d12.cpp ShadowBeforeDraw.
         if (!a.pretransformed && target_w == guest_width_ && target_h == guest_height_) {
             const bool tests = z_en && (z_wr || (z_fn != 0x207u && z_fn != 8u));
-            if (z_en && z_wr) {
+            if (z_en && z_wr && zs_va != 0) {
                 scene_rt_va_ = rt_va;
                 scene_zs_va_ = zs_va;
                 scene_w_ = target_w;
@@ -2049,8 +2049,11 @@ private:
         if (!h) h = guest_height_;
         uint32_t pw = w, ph = h;
         PhysicalTargetSize(w, h, pw, ph);
+        // Keep unbound-ZS scratch depth textures completely separate from real guest depth
+        // buffers in depth_rts_ so color render targets (car paint/vinyl, envmap, neon RT,
+        // backbuffer) can never pollute depth_rts_ or get mistaken for depth surfaces by DepthCopy.
         const uint64_t key = DepthKey(zs_va, w, h);
-        auto& dt = depth_rts_[key];
+        auto& dt = (zs_va != 0) ? depth_rts_[key] : scratch_depth_rts_[key];
         if (!dt.tex || dt.w != w || dt.h != h || dt.phys_w != pw || dt.phys_h != ph) {
             MTLTextureDescriptor* dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                           width:pw
@@ -2096,9 +2099,10 @@ private:
     bool DepthCopy(const State& s) {
         TextureDesc d;
         if (!s.rt.header || !s.textures[0] || !Describe(s.textures[0], d) || Format(d.format).depth ||
-            d.cube || d.depth != 1) {
+            d.cube || d.depth != 1 || !d.data) {
             return false;
         }
+        if (color_rts_.find(d.data) != color_rts_.end()) return false;
         const uint64_t src_key = DepthKey(d.data, d.width, d.height);
         auto si = depth_rts_.find(src_key);
         if (si == depth_rts_.end() || !si->second.tex) return false;
@@ -2107,6 +2111,7 @@ private:
         SurfaceSize(s.rt, gw, gh);
         if (!gw || !gh) return false;
         const uint32_t dst_va = mem::VirtualFromPhysical(s.rt.data);
+        if (!dst_va || color_rts_.find(dst_va) != color_rts_.end()) return false;
         const uint64_t dst_key = DepthKey(dst_va, gw, gh);
         auto di = depth_rts_.find(dst_key);
         if (di == depth_rts_.end()) {
@@ -2667,6 +2672,7 @@ private:
     uint32_t last_rt_va_ = 0;
     std::unordered_map<uint32_t, ColorTarget> color_rts_;
     std::unordered_map<uint64_t, DepthTarget> depth_rts_;
+    std::unordered_map<uint64_t, DepthTarget> scratch_depth_rts_;
     CAMetalLayer* layer_ = nil;
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> queue_ = nil;
