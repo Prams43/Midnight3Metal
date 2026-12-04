@@ -106,7 +106,7 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
   - Preserves live offscreen GPU render targets (such as neon masks and reflection maps) via memory-signature validation across unchanged `BlockOnResource` / `Lock` syncs, with guest-space half-texel alignment for post-processing passes.
   - Configurable **Resolution Scale** (`1.0x 480p` / `1.5x 720p` / `2.0x 960p`), **Anisotropic 8x Filtering**, **Frame Rate Cap** (`60` / `30 FPS`), and **Balanced Peripheral Motion Blur**.
 - **Xbox DirectSound & XACT Software Mixer (`sdk/runtime/xdk/dsound.cpp`)**
-  - Full HLE DirectSound buffer and stream mixer on Apple Audio Queue Services (`48 kHz` stereo float) with Xbox ADPCM/PCM decoding, 3D surround + LFE/I3DL2 stereo downmix for full-impact collisions, submix pitch bending (engine RPM), envelopes, underrun-safe music streaming, and clean async `FlushEx` stream lifecycles.
+  - Full HLE DirectSound buffer and stream mixer on Apple Audio Queue Services (`48 kHz` stereo float, `20 ms × 4` queued buffers) with Xbox ADPCM/PCM decoding, 3D surround + LFE/I3DL2 stereo downmix for full-impact collisions, submix pitch bending (engine RPM), envelopes, underrun-safe music streaming with `EINTR`/partial-read retry handling on `.iso`/`.xiso` and APFS reads, and clean async `FlushEx` stream lifecycles.
 - **Pre-Launch Setup, Direct ISO Support & File Integrity Screen (`ios-app/ViewController.mm`)**
   - Supports loading **direct Xbox `.iso` / `.xiso` disc images** (both full Redump ISOs and XISOs — **no PC or extraction required**) as well as extracted `default.xbe` folders.
   - Automatically creates `MC3 Remix/save/` and a helper note on first launch so **`Files → On My iPhone → MC3 Remix`** appears immediately in the iOS Files app.
