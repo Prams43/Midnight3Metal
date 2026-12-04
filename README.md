@@ -86,7 +86,7 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
 | **Garage & Car Customization** | ✅ Working | 128 MB guest memory mode expands the game heap (47 MB → 111 MB) to prevent Garage OOM crashes |
 | **Audio (Music + 3D Vehicle SFX)** | ✅ Working | 48 kHz DirectSound/XACT mixer on Audio Queue Services; uninterrupted soundtrack playback, LFE/I3DL2 collision folddown & 3D engine/NOS/crash SFX |
 | **Bink FMV Cutscenes** | ✅ Working | Intro & career Bink movies decoded and rendered natively |
-| **Touch Controls & HUD/Minimap Editor** | ✅ Working | iOS Liquid Glass icons, Steer Arrows / Analog Stick, Garage 360° touch-drag camera, draggable & resizable buttons and in-game minimap |
+| **Touch Controls & HUD/Minimap Editor** | ✅ Working | iOS Liquid Glass icons, Steer Arrows / Analog Stick, in-game Right Analog Stick (`R`), Garage 360° touch-drag camera, draggable & resizable buttons and in-game minimap |
 | **Save Data & Profiles** | ✅ Working | Persisted in `MC3 Remix/save/E/UDATA/54540079/` |
 | **Xbox Live / Online Multiplayer** | ⛔ Offline | Stubbed cleanly so single-player career, arcade, and garage work without errors |
 
@@ -112,7 +112,7 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
   - Built-in **`IMPORT ISO`** picker validates the Xbox disc header before importing, verifies `default.xbe` (`GAME ISO DETECTED`), and keeps save data completely separate in `save/E/UDATA/54540079/`.
   - Lets you configure resolution, filtering, FPS cap, motion blur, minimap position, steering mode, FPS overlay, and audio before entering the game.
 - **iOS Liquid Glass Touch HUD & Live Minimap Editor (`sdk/runtime/app/ios_touch_controls.mm`)**
-  - Custom translucent **iOS Liquid Glass** button icon set (gas/brake pedals, analog stick / steer arrows, handbrake, nitro, special ability, camera, look back, headlights, next track, pause, map, and menu controls).
+  - Custom translucent **iOS Liquid Glass** button icon set (gas/brake pedals, left analog stick / steer arrows, in-game right analog stick `R`, handbrake, nitro, special ability, camera, look back, headlights, next track, pause, map, and menu controls).
   - Auto-switches between **Driving** and **Menu / Garage** control layouts (with manual override), including single-finger touch-drag anywhere on screen to smoothly orbit the Garage camera 360° alongside `ZOOM-`/`ZOOM+` and `VIEW`.
   - Tap **`⚙`** in-game to open the frosted-glass **HUD Editor** — drag any touch button **or the in-game Xbox minimap** anywhere on screen, resize individual buttons or scale the entire HUD, adjust opacity, toggle minimap/FPS visibility, and save your layout across sessions.
 - **Automated CI iOS IPA Build (`.github/workflows/ios-build.yml`)**
@@ -156,7 +156,7 @@ No jailbreak and **no JIT** are required.
 ## Controls
 
 - **Touch Controls (Liquid Glass HUD):**
-  - Automatically switches between **Driving** (gas, brake/reverse, handbrake, nitro, special/zone, steer arrows or analog stick, pause, map, camera, look back, headlights, next track) and **Menu / Garage** (D-pad, accept, back, `VIEW`, `ZOOM-`/`ZOOM+`).
+  - Automatically switches between **Driving** (gas, brake/reverse, handbrake, nitro, special/zone, steer arrows or left analog stick, right analog stick `R` for camera look & weight transfer/hydraulics, pause, map, camera, look back, headlights, next track) and **Menu / Garage** (D-pad, accept, back, `VIEW`, `ZOOM-`/`ZOOM+`).
   - **Garage 360° Camera:** Touch and drag anywhere on the open screen in the Garage to rotate and tilt around your vehicle smoothly.
   - Tap **`⚙`** in the top bar at any time to drag/resize buttons and reposition the in-game minimap.
 
