@@ -101,7 +101,7 @@ Instead of running an x86 CPU emulator or requiring JIT, the original Xbox execu
 
 - **Native Apple Metal Renderer (`sdk/runtime/gpu/metal.mm`)**
   - Translates NV2A fixed-function pipelines, programmable vertex shaders, and Xbox pixel combiners directly to Metal Shading Language (MSL).
-  - Supports offscreen render targets, feedback copies, viewport/scissor clipping, masked/sub-rect clears, hardware stencil (`Depth32Float_Stencil8`), two-pass signed blend (`ADD_SIGNED` / `REVSUBTRACT_SIGNED`), real-time depth-projected car headlight beams, NV2A polygon offset / depth-bias (eliminating road Z-fighting), backface culling, P8 paletted textures, cube/3D textures, and Bink video decoding.
+  - Supports offscreen render targets keyed by `(va, width, height)`, feedback copies, `DepthCopy` downscaling (`640×480` → `320×240`), hardware `depth2d` shadow comparison sampling, viewport/scissor clipping, masked/sub-rect clears, hardware stencil (`Depth32Float_Stencil8`), two-pass signed blend (`ADD_SIGNED` / `REVSUBTRACT_SIGNED`), real-time depth-projected car headlight beams, NV2A polygon offset / depth-bias (eliminating road Z-fighting), backface culling, P8 paletted textures, cube/3D textures, and Bink video decoding.
   - Triple-buffered transient upload ring buffer (`MTLBuffer`), zero-copy vertex layouts, and per-encoder state caching for high frame rates without sacrificing visual quality.
   - Configurable **Resolution Scale** (`1.0x 480p` / `1.5x 720p` / `2.0x 960p`), **Anisotropic 8x Filtering**, **Frame Rate Cap** (`60` / `30 FPS`), and **Balanced Peripheral Motion Blur**.
 - **Xbox DirectSound & XACT Software Mixer (`sdk/runtime/xdk/dsound.cpp`)**
