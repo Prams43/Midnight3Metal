@@ -5,11 +5,13 @@
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "core/hitch_prof.h"
+#include "core/input.h"
 #include "core/log.h"
 #include "kernel/kernel.h"
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 #import <dispatch/dispatch.h>
 #include <algorithm>
 #include <array>
@@ -126,9 +128,15 @@ fragment float4 speed_blur_fs(BlitOut in [[stage_in]],
     return float4(c.rgb, a);
 }
 
-vertex float4 clear_vs(uint vid [[vertex_id]], constant float& depth_z [[buffer(0)]]) {
+struct ClearOut {
+    float4 position [[position]];
+};
+
+vertex ClearOut clear_vs(uint vid [[vertex_id]], constant float& depth_z [[buffer(0)]]) {
     float2 pos[3] = { float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f) };
-    return float4(pos[vid], depth_z, 1.0f);
+    ClearOut o;
+    o.position = float4(pos[vid], depth_z, 1.0f);
+    return o;
 }
 
 fragment float4 clear_fs(constant float4& col [[buffer(0)]]) {
@@ -618,6 +626,7 @@ public:
                     ct.pending_clear = true;
                     ct.drawn = true;
                     ct.drawn_epoch = DirtyEpoch(rt_va);
+                    if (rt_va) color_rt_by_va_[rt_va] = DepthKey(rt_va, w, h);
                     last_rt_key_ = DepthKey(rt_va, w, h);
                     if (encoder_ && active_color_tex_ == ct.tex) EndEncoder();
                 } else {
@@ -664,6 +673,7 @@ public:
                             }
                             ct.drawn = true;
                             ct.drawn_epoch = DirtyEpoch(rt_va);
+                            if (rt_va) color_rt_by_va_[rt_va] = DepthKey(rt_va, w, h);
                             if (also_z) handled_z = true;
                         }
                     }
@@ -893,15 +903,19 @@ public:
                     tex_dims[t][1] = td.height ? float(td.height) : 1.0f;
                     const uint32_t min_f = s.tss[size_t(t)][kTssMinFilter];
                     const uint32_t mag_f = s.tss[size_t(t)][kTssMagFilter];
-                    const bool want_lin = (min_f == 0 || min_f >= 2) || (mag_f == 0 || mag_f >= 2);
+                    // Match d3d12.cpp StageSampler: D3DTEXF_LINEAR=2, ANISOTROPIC=3; 0/1 are POINT.
+                    // Never force bilinear on point-sampled masks (such as 360x240 1/255 alpha volumes).
+                    const bool min_lin = (min_f >= 2u);
+                    const bool mag_lin = (mag_f >= 2u);
                     if (shadow_kind) {
-                        stage_smp[t] = GetShadowSampler(s.rs[kRsShadowFunc], want_lin);
+                        stage_smp[t] = GetShadowSampler(s.rs[kRsShadowFunc], min_lin || mag_lin);
                     } else {
                         const uint32_t addr_u = td.linear ? (s.tss[size_t(t)][kTssAddressU] == 4 ? 4u : 3u) : s.tss[size_t(t)][kTssAddressU];
                         const uint32_t addr_v = td.linear ? (s.tss[size_t(t)][kTssAddressV] == 4 ? 4u : 3u) : s.tss[size_t(t)][kTssAddressV];
+                        const uint32_t addr_w = s.tss[size_t(t)][kTssAddressW];
                         const uint32_t border = s.tss[size_t(t)][kTssBorderColor];
-                        const bool stage_aniso = use_aniso && !is_rt && tex_info[t].kind == kTex2D && !td.linear && want_lin;
-                        stage_smp[t] = GetStageSampler(addr_u, addr_v, want_lin, stage_aniso, border);
+                        const bool stage_aniso = use_aniso && !is_rt && tex_info[t].kind == kTex2D && !td.linear && (min_lin && mag_lin);
+                        stage_smp[t] = GetStageSampler(addr_u, addr_v, addr_w, min_lin, mag_lin, stage_aniso, border);
                     }
                 }
             }
@@ -1010,6 +1024,14 @@ public:
         const FixedKey fk = is_prog_vs ? FixedKey{} : MakeFixedKey(s);
         const uint32_t signed_op = (blend_on && (blend_op == 0xF005u || blend_op == 0xF006u) &&
                                     src_b == 1u && dst_b == 1u) ? blend_op : 0u;
+        if (blend_on && (blend_op == 0xF005u || blend_op == 0xF006u) && !signed_op) {
+            static int logged_signed_approx = 0;
+            if (logged_signed_approx < 4) {
+                ++logged_signed_approx;
+                LOGR("metal: SignedBlend non-1/1 op=%X src=%X dst=%X rt=%08X (%ux%u)",
+                     blend_op, src_b, dst_b, rt_va, target_w, target_h);
+            }
+        }
         const uint32_t eff_blend_op = signed_op ? (signed_op == 0xF006u ? 0x8006u : 0x800Bu) : blend_op;
         uint64_t vs_hash = 0, ps_hash = 0;
         id<MTLFunction> active_vs = nil;
@@ -1041,7 +1063,7 @@ public:
             } else {
                 std::string ps_hlsl = PixelHlsl(pk);
                 std::string ps_msl = TranslatePixelHlslToMsl(ps_hlsl, pk);
-                active_fs = GetOrCompileFunction(ps_hash, ps_msl, @"fs_main", fs_cache_);
+                active_fs = GetOrCompileFunction(ps_hash, ps_msl, @"fs_main", fs_cache_, pk.signed_half != 0);
             }
         }
 
@@ -1132,6 +1154,27 @@ public:
         const bool z_wr = zs_valid && (s.simple[kMZWriteEnable / 4] != 0);
         const uint32_t z_fn = s.simple[kMZFunc / 4];
 
+        // Update in-game right-stick 360-degree camera orbit once per frame, and apply it to
+        // main-scene 3D draws (plus half-res light volumes) without affecting minimap/reflections/HUD.
+        UpdateOrbitCamera();
+        const bool is_main_scene_draw = !a.pretransformed &&
+            target_w == guest_width_ && target_h == guest_height_ &&
+            s.viewport.x == 0 && s.viewport.y == 0 &&
+            s.viewport.w == guest_width_ && s.viewport.h == guest_height_;
+        const bool is_half_scene_draw = !a.pretransformed &&
+            target_w * 2 == guest_width_ && target_h * 2 == guest_height_;
+        const float* active_view_ptr = s.transforms[2].data();
+        bool use_orbit_view = false;
+        if (orbit_active_ && (is_main_scene_draw || is_half_scene_draw)) {
+            if (!orbit_v_valid_ || std::memcmp(orbit_v_orig_, s.transforms[2].data(), sizeof(orbit_v_orig_)) != 0) {
+                std::memcpy(orbit_v_orig_, s.transforms[2].data(), sizeof(orbit_v_orig_));
+                BuildOrbitView(s, orbit_v_new_);
+                orbit_v_valid_ = true;
+            }
+            active_view_ptr = orbit_v_new_;
+            use_orbit_view = true;
+        }
+
         // Track main 3D scene target & inject real-time car headlight beams right after opaque
         // geometry (before blended decals/smoke/glass/HUD), matching d3d12.cpp ShadowBeforeDraw.
         if (!depth_only && !a.pretransformed && target_w == guest_width_ && target_h == guest_height_) {
@@ -1142,7 +1185,7 @@ public:
                 scene_w_ = target_w;
                 scene_h_ = target_h;
                 scene_viewport_ = s.viewport;
-                std::memcpy(scene_view_, s.transforms[2].data(), sizeof(scene_view_));
+                std::memcpy(scene_view_, active_view_ptr, sizeof(scene_view_));
                 std::memcpy(scene_proj_, s.transforms[3].data(), sizeof(scene_proj_));
                 if (s.host[0] >= 1.0f) {
                     scene_host_ = s.host;
@@ -1158,6 +1201,7 @@ public:
         if (active_ct_ && !depth_only) {
             active_ct_->drawn = true;
             active_ct_->drawn_epoch = DirtyEpoch(rt_va);
+            if (rt_va) color_rt_by_va_[rt_va] = current_rt_key;
             last_rt_key_ = current_rt_key;
         }
 
@@ -1310,7 +1354,7 @@ public:
                 std::memset(&dc, 0, sizeof(dc));
             }
             FillDrawConstants(s, fk, dc, tex_dims, stage_is_rt, stage_rt_pw, stage_rt_ph,
-                              target_w, target_h, is_prog_vs, a.pretransformed);
+                              target_w, target_h, is_prog_vs, a.pretransformed, active_view_ptr);
             id<MTLBuffer> dc_buf = nil;
             NSUInteger dc_off = 0;
             if (!AllocateRing(&dc, sizeof(dc), 256, dc_buf, dc_off)) return;
@@ -1331,17 +1375,21 @@ public:
             // and fixed-function vertex shaders never read vc.c either. Only upload s.vsc for
             // programmable vertex shaders, and skip the upload when constants are unchanged.
             if (is_prog_vs) {
-                if (!bound_vsc_valid_ || std::memcmp(s.vsc.data(), bound_vsc_.data(), sizeof(s.vsc)) != 0) {
+                const void* vsc_src = s.vsc.data();
+                if (use_orbit_view && ApplyOrbitToVsc(s, orbit_v_orig_, orbit_v_new_, scratch_vsc_)) {
+                    vsc_src = scratch_vsc_.data();
+                }
+                if (!bound_vsc_valid_ || std::memcmp(vsc_src, bound_vsc_.data(), sizeof(s.vsc)) != 0) {
                     id<MTLBuffer> vc_buf = nil;
                     NSUInteger vc_off = 0;
-                    if (!AllocateRing(s.vsc.data(), sizeof(s.vsc), 256, vc_buf, vc_off)) return;
+                    if (!AllocateRing(vsc_src, sizeof(s.vsc), 256, vc_buf, vc_off)) return;
                     if (vc_buf == bound_vs_buf16_) {
                         [encoder_ setVertexBufferOffset:vc_off atIndex:16];
                     } else {
                         [encoder_ setVertexBuffer:vc_buf offset:vc_off atIndex:16];
                         bound_vs_buf16_ = vc_buf;
                     }
-                    std::memcpy(bound_vsc_.data(), s.vsc.data(), sizeof(s.vsc));
+                    std::memcpy(bound_vsc_.data(), vsc_src, sizeof(s.vsc));
                     bound_vsc_valid_ = true;
                 }
             }
@@ -1416,6 +1464,7 @@ public:
         // Pass 1 handled non-negative signed bytes [0..127]; Pass 2 handles negative bytes [128..255]
         // with the opposite blend equation (used by MC3's 320x240 car light volume alpha stencil).
         if (signed_op && use_translated) {
+            if (!signed_rt_va_ && rt_va) signed_rt_va_ = rt_va;
             static bool logged_signed = false;
             if (!logged_signed) {
                 logged_signed = true;
@@ -1430,7 +1479,7 @@ public:
             } else {
                 std::string ps_hlsl2 = PixelHlsl(pk);
                 std::string ps_msl2 = TranslatePixelHlslToMsl(ps_hlsl2, pk);
-                fs2 = GetOrCompileFunction(ps_hash2, ps_msl2, @"fs_main", fs_cache_);
+                fs2 = GetOrCompileFunction(ps_hash2, ps_msl2, @"fs_main", fs_cache_, true);
             }
             if (fs2) {
                 const uint32_t eff_op2 = (signed_op == 0xF006u) ? 0x800Bu : 0x8006u;
@@ -1440,6 +1489,39 @@ public:
                     [encoder_ setRenderPipelineState:pso2];
                     bound_pso_ = pso2;
                     emit_draw();
+                }
+            }
+        }
+        // One-time diagnostic trace of draws writing to or sampling the SignedBlend light-volume RT.
+        if (signed_rt_va_) {
+            if (rt_va == signed_rt_va_ && signed_rt_write_logs_ < 8) {
+                const uint64_t sig = (uint64_t(blend_on) << 60) | (uint64_t(blend_op & 0xFFFFu) << 44) |
+                                     (uint64_t(src_b & 0xFFF) << 32) | (uint64_t(dst_b & 0xFFF) << 20) |
+                                     (uint64_t(cw_raw & 0x01010101u) ? (uint64_t(write_mask) << 12) : 0ull) |
+                                     (uint64_t(s.ps ? 1 : 0) << 8) | uint64_t(s.rs[kRsCullMode] & 0xFF);
+                if (signed_rt_write_seen_.insert(sig).second) {
+                    ++signed_rt_write_logs_;
+                    LOGR("metal: LightRT WRITE #%u rt=%08X (%ux%u) b=%d(%X/%X op=%X) cw=%X z=%d/%d/%X cull=%X ps=%d vs=%X tf=%08X bc=%08X",
+                         signed_rt_write_logs_, rt_va, target_w, target_h, int(blend_on), src_b, dst_b, blend_op,
+                         cw_raw, int(z_en), int(z_wr), z_fn, s.rs[kRsCullMode], s.ps ? 1 : 0, s.vs_handle,
+                         s.rs[kRsTextureFactor], s.simple[kMBlendColor / 4]);
+                }
+            }
+            for (int t = 0; t < 4; ++t) {
+                if (!s.textures[t]) continue;
+                TextureDesc td{};
+                if (Describe(s.textures[t], td) && td.data == signed_rt_va_ && signed_rt_read_logs_ < 8) {
+                    const uint64_t sig = (uint64_t(rt_va) << 32) | (uint64_t(blend_on) << 31) |
+                                         (uint64_t(src_b & 0xFFF) << 19) | (uint64_t(dst_b & 0xFFF) << 7) |
+                                         (uint64_t(stage_is_rt[t]) << 6) | uint64_t(t);
+                    if (signed_rt_read_seen_.insert(sig).second) {
+                        ++signed_rt_read_logs_;
+                        LOGR("metal: LightRT READ #%u st=%d td=%ux%u fmt=%X hit=%d -> rt=%08X (%ux%u) b=%d(%X/%X op=%X) ps=%d at=%d/%X/%u tf=%08X bc=%08X",
+                             signed_rt_read_logs_, t, td.width, td.height, td.format, int(stage_is_rt[t]),
+                             rt_va, target_w, target_h, int(blend_on), src_b, dst_b, blend_op, s.ps ? 1 : 0,
+                             int(s.simple[kMAlphaTestEnable / 4] != 0), s.simple[kMAlphaFunc / 4],
+                             s.simple[kMAlphaRef / 4] & 0xFFu, s.rs[kRsTextureFactor], s.simple[kMBlendColor / 4]);
+                    }
                 }
             }
         }
@@ -1496,6 +1578,7 @@ public:
                 dst_ct.pending_clear = false;
                 dst_ct.drawn = true;
                 dst_ct.drawn_epoch = DirtyEpoch(dst_va);
+                color_rt_by_va_[dst_va] = DepthKey(dst_va, dw, dh);
                 return;
             }
             // CPU-written surface copy in guest memory (e.g. video/splash surfaces)
@@ -1555,6 +1638,7 @@ public:
             ++frame_id_;
             scene_rt_va_ = 0;
             scene_has_cars_ = false;
+            orbit_v_valid_ = false;
             g_presented_frames.fetch_add(1, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lk(g_minimap_lock);
@@ -1621,13 +1705,14 @@ private:
     }
 
     id<MTLFunction> GetOrCompileFunction(uint64_t hash, const std::string& msl, NSString* entry,
-                                         std::unordered_map<uint64_t, id<MTLFunction>>& cache) {
+                                         std::unordered_map<uint64_t, id<MTLFunction>>& cache,
+                                         bool exact_math = false) {
         if (auto it = cache.find(hash); it != cache.end()) return it->second;
         const uint64_t t0 = hitch::NowUs();
         @autoreleasepool {
             NSError* err = nil;
             MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-            opts.fastMathEnabled = YES;
+            opts.fastMathEnabled = exact_math ? NO : YES;
             id<MTLLibrary> lib = [device_ newLibraryWithSource:@(msl.c_str()) options:opts error:&err];
             if (!lib) {
                 if (failed_shaders_.insert(hash).second) {
@@ -1682,7 +1767,8 @@ private:
 
     void FillDrawConstants(const State& s, const FixedKey& fk, DrawConstants& dc, const float tex_dims[4][2],
                            const bool stage_is_rt[4], const uint32_t stage_rt_pw[4], const uint32_t stage_rt_ph[4],
-                           uint32_t target_w, uint32_t target_h, bool is_prog_vs, bool pretransformed) {
+                           uint32_t target_w, uint32_t target_h, bool is_prog_vs, bool pretransformed,
+                           const float* view_override = nullptr) {
         const float gw = float(target_w ? target_w : guest_width_);
         const float gh = float(target_h ? target_h : guest_height_);
         dc.surf[0] = gw;
@@ -1724,14 +1810,12 @@ private:
 
         unpack_c(s.rs[kRsTextureFactor], dc.tfactor);
 
-        if (s.ps) {
-            for (int i = 0; i < 8; ++i) {
-                unpack_c(s.simple[kMPsConstant0 / 4 + i], dc.pc[i * 2 + 0]);
-                unpack_c(s.simple[kMPsConstant1 / 4 + i], dc.pc[i * 2 + 1]);
-            }
-            unpack_c(s.simple[kMPsFinalConstant0 / 4], dc.pc[16]);
-            unpack_c(s.simple[kMPsFinalConstant1 / 4], dc.pc[17]);
+        for (int i = 0; i < 8; ++i) {
+            unpack_c(s.simple[kMPsConstant0 / 4 + i], dc.pc[i * 2 + 0]);
+            unpack_c(s.simple[kMPsConstant1 / 4 + i], dc.pc[i * 2 + 1]);
         }
+        unpack_c(s.simple[kMPsFinalConstant0 / 4], dc.pc[16]);
+        unpack_c(s.simple[kMPsFinalConstant1 / 4], dc.pc[17]);
 
         for (int t = 0; t < 4; ++t) {
             dc.texsize[t][0] = tex_dims[t][0];
@@ -1753,9 +1837,10 @@ private:
         // Programmable vertex shaders use vc.c[0..191] instead of fixed-function matrices & lights.
         if (is_prog_vs) return;
 
+        const float* view_m = view_override ? view_override : s.transforms[2].data();
         if (!pretransformed) {
             float wv[16], wvp[16], full[16], n[16] = {};
-            MulMat4(s.transforms[256].data(), s.transforms[2].data(), wv);
+            MulMat4(s.transforms[256].data(), view_m, wv);
             MulMat4(wv, s.transforms[3].data(), wvp);
             const auto& vp = s.viewport;
             const float vw = vp.w ? float(vp.w) : gw;
@@ -1787,7 +1872,7 @@ private:
             std::memcpy(dc.mat, s.material.data(), sizeof(float) * 16);
             dc.mat[4][0] = s.material[16];
             unpack_c(s.rs[kRsAmbient], dc.amb);
-            const float* vm = s.transforms[2].data();
+            const float* vm = view_m;
             for (int i = 0; i < 8; ++i) {
                 if (!((fk.types >> (i * 2)) & 3)) continue;
                 float f[26];
@@ -2067,7 +2152,6 @@ private:
         PhysicalTargetSize(w, h, pw, ph);
         const uint64_t key = DepthKey(rt_va, w, h);
         auto& ct = color_rts_[key];
-        if (rt_va != 0) color_rt_vas_.insert(rt_va);
         if (!ct.tex || ct.w != w || ct.h != h || ct.phys_w != pw || ct.phys_h != ph) {
             MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                           width:pw
@@ -2194,10 +2278,10 @@ private:
         const uint64_t dst_key = DepthKey(dst_va, gw, gh);
         auto di = depth_rts_.find(dst_key);
         if (di == depth_rts_.end()) {
-            // Handle frame-1 640x480 -> 320x240 depth downsample before dst has been cleared/bound as ZS,
-            // while never mistaking an existing color RT for a depth buffer.
+            // Handle frame-1 640x480/720x480 -> 320x240/360x240 depth downsample before dst has been
+            // cleared/bound as ZS, while never mistaking a same-size color RT for a depth buffer.
             if (dst_key == src_key || gw * 2 != d.width || gh * 2 != d.height ||
-                color_rt_vas_.find(dst_va) != color_rt_vas_.end()) {
+                color_rts_.find(dst_key) != color_rts_.end()) {
                 return false;
             }
             EnsureDepthTarget(dst_va, gw, gh);
@@ -2241,6 +2325,172 @@ private:
             dst.pending_stencil_clear = false;
         }
         return true;
+    }
+
+    void UpdateOrbitCamera() {
+        if (orbit_updated_frame_ == frame_id_) return;
+        orbit_updated_frame_ = frame_id_;
+        const double now = CACurrentMediaTime();
+        const float dt = (orbit_last_time_ > 0.0)
+            ? std::clamp(float(now - orbit_last_time_), 0.0f, 0.05f)
+            : (1.0f / 60.0f);
+        orbit_last_time_ = now;
+
+        if (input::GetUiMode() != input::UiMode::Driving) {
+            orbit_yaw_ = 0.0f;
+            orbit_pitch_ = 0.0f;
+            orbit_active_ = false;
+            return;
+        }
+
+        float rx = 0.0f, ry = 0.0f;
+        input::GetRightStick(rx, ry);
+        constexpr float kDead = 0.06f;
+        constexpr float kPi = 3.14159265f;
+        if (std::fabs(rx) > kDead || std::fabs(ry) > kDead) {
+            if (std::fabs(rx) > kDead) {
+                orbit_yaw_ += rx * 2.65f * dt;
+                while (orbit_yaw_ > kPi) orbit_yaw_ -= 2.0f * kPi;
+                while (orbit_yaw_ < -kPi) orbit_yaw_ += 2.0f * kPi;
+            }
+            if (std::fabs(ry) > kDead) {
+                orbit_pitch_ = std::clamp(orbit_pitch_ + ry * 1.40f * dt, -0.26f, 0.52f);
+            }
+        } else if (orbit_active_) {
+            const float decay = std::exp(-7.5f * dt);
+            orbit_yaw_ *= decay;
+            orbit_pitch_ *= decay;
+            if (std::fabs(orbit_yaw_) < 0.002f) orbit_yaw_ = 0.0f;
+            if (std::fabs(orbit_pitch_) < 0.002f) orbit_pitch_ = 0.0f;
+        }
+        orbit_active_ = (std::fabs(orbit_yaw_) > 1e-4f || std::fabs(orbit_pitch_) > 1e-4f);
+    }
+
+    void BuildOrbitView(const State& s, float out[16]) const {
+        const float* v = s.transforms[2].data();
+        const float rx = v[0], ry = v[4], rz = v[8];
+        const float ux = v[1], uy = v[5], uz = v[9];
+        const float c2x = v[2], c2y = v[6], c2z = v[10];
+        const float ex = -(v[12] * rx + v[13] * ux + v[14] * c2x);
+        const float ey = -(v[12] * ry + v[13] * uy + v[14] * c2y);
+        const float ez = -(v[12] * rz + v[13] * uz + v[14] * c2z);
+
+        // Preserve original view/projection handedness (D3D8 LH: proj[11]>0, +Z fwd; RH: proj[11]<0, -Z fwd).
+        const float rh = (s.transforms[3][11] < 0.0f) ? -1.0f : 1.0f;
+        const float fx = c2x * rh, fy = c2y * rh, fz = c2z * rh;
+
+        const float aim_x = ex + fx * 5.2f;
+        const float aim_y = ey + fy * 5.2f;
+        const float aim_z = ez + fz * 5.2f;
+
+        float px = aim_x, py = aim_y, pz = aim_z;
+        float min_eye_y = ey - 0.8f;
+
+        const float* host_src = (s.host[0] >= 1.0f) ? s.host.data()
+                              : (scene_has_cars_ ? scene_host_.data() : nullptr);
+        if (host_src) {
+            const size_t n = std::min<size_t>(size_t(host_src[0]), State::kHostCars);
+            float best_d2 = 18.0f * 18.0f;
+            for (size_t i = 0; i < n; ++i) {
+                const float* m = host_src + 4 + i * State::kHostCarStride;
+                const float cx = m[9], cy = m[10], cz = m[11];
+                if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz)) continue;
+                const float dx = cx - aim_x, dy = cy - aim_y, dz = cz - aim_z;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    px = cx;
+                    py = cy + 0.95f;
+                    pz = cz;
+                    min_eye_y = cy + 0.60f;
+                }
+            }
+        }
+
+        const float ox = ex - px, oy = ey - py, oz = ez - pz;
+        const float dist = std::clamp(std::sqrt(ox * ox + oy * oy + oz * oz), 3.2f, 14.0f);
+        const float base_yaw = std::atan2(ox, oz);
+        const float base_pitch = std::asin(std::clamp(oy / dist, -0.75f, 0.75f));
+        const float ny = base_yaw + orbit_yaw_;
+        const float np = std::clamp(base_pitch + orbit_pitch_, 0.04f, 0.92f);
+
+        const float cp = std::cos(np);
+        const float nx = px + std::sin(ny) * cp * dist;
+        const float ny_eye = std::max(py + std::sin(np) * dist, min_eye_y);
+        const float nz = pz + std::cos(ny) * cp * dist;
+
+        // Build left-handed D3D8 LookAt view matrix matching debug_tools.cpp ToView.
+        float dfx = px - nx, dfy = py - ny_eye, dfz = pz - nz;
+        const float flen = std::sqrt(dfx * dfx + dfy * dfy + dfz * dfz);
+        if (flen > 1e-5f) { dfx /= flen; dfy /= flen; dfz /= flen; }
+        else { dfx = 0.0f; dfy = 0.0f; dfz = 1.0f; }
+
+        // Match original handedness (LH: right = up x fwd, col2 = +fwd; RH: right = fwd x up, col2 = -fwd).
+        float drx = dfz * rh, dry = 0.0f, drz = -dfx * rh;
+        const float rlen = std::sqrt(drx * drx + drz * drz);
+        if (rlen > 1e-5f) { drx /= rlen; drz /= rlen; }
+        else { drx = 1.0f; drz = 0.0f; }
+
+        // up = (LH: fwd x right, RH: right x fwd)
+        const float dux = (dfy * drz - dfz * dry) * rh;
+        const float duy = (dfz * drx - dfx * drz) * rh;
+        const float duz = (dfx * dry - dfy * drx) * rh;
+
+        const float oc2x = dfx * rh, oc2y = dfy * rh, oc2z = dfz * rh;
+        out[0] = drx; out[1] = dux; out[2] = oc2x; out[3] = 0.0f;
+        out[4] = dry; out[5] = duy; out[6] = oc2y; out[7] = 0.0f;
+        out[8] = drz; out[9] = duz; out[10] = oc2z; out[11] = 0.0f;
+        out[12] = -(drx * nx + dry * ny_eye + drz * nz);
+        out[13] = -(dux * nx + duy * ny_eye + duz * nz);
+        out[14] = -(oc2x * nx + oc2y * ny_eye + oc2z * nz);
+        out[15] = 1.0f;
+    }
+
+    static bool ApplyOrbitToVsc(const State& s, const float v_orig[16], const float v_new[16],
+                                std::array<std::array<float, 4>, 192>& out_vsc) {
+        const float* proj = s.transforms[3].data();
+        float vp_orig[16], inv_vp[16], vp_new[16], m_clip[16];
+        MulMat4(v_orig, proj, vp_orig);
+        if (!InvertMat4(vp_orig, inv_vp)) return false;
+        MulMat4(v_new, proj, vp_new);
+        MulMat4(inv_vp, vp_new, m_clip);
+
+        // MC3 car/ped/light-volume vertex programs store transpose(W * V * P) in c4..c7 (vsc[100..103])
+        // or c0..c3 (vsc[96..99]). Verify W = wvp * inv(vp_orig) is a rigid/affine world matrix
+        // before replacing it with W * V_orbit * P = wvp * m_clip.
+        auto try_slot = [&](size_t base_reg) -> bool {
+            float wvp[16], w[16];
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    wvp[r * 4 + c] = s.vsc[base_reg + size_t(c)][size_t(r)];
+                }
+            }
+            MulMat4(wvp, inv_vp, w);
+            for (float f : w) {
+                if (!std::isfinite(f)) return false;
+            }
+            if (std::fabs(w[3]) > 0.02f || std::fabs(w[7]) > 0.02f ||
+                std::fabs(w[11]) > 0.02f || std::fabs(w[15] - 1.0f) > 0.02f) {
+                return false;
+            }
+            for (int r = 0; r < 3; ++r) {
+                const float n = std::sqrt(w[r * 4 + 0] * w[r * 4 + 0] +
+                                          w[r * 4 + 1] * w[r * 4 + 1] +
+                                          w[r * 4 + 2] * w[r * 4 + 2]);
+                if (n < 0.05f || n > 20.0f) return false;
+            }
+            float wvp_new[16];
+            MulMat4(wvp, m_clip, wvp_new);
+            out_vsc = s.vsc;
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    out_vsc[base_reg + size_t(c)][size_t(r)] = wvp_new[r * 4 + c];
+                }
+            }
+            return true;
+        };
+
+        return try_slot(100) || try_slot(96);
     }
 
     void ApplyHeadlightBeams() {
@@ -2515,21 +2765,24 @@ private:
         }
     }
 
-    id<MTLSamplerState> GetStageSampler(uint32_t addr_u, uint32_t addr_v, bool linear, bool aniso, uint32_t border) {
+    id<MTLSamplerState> GetStageSampler(uint32_t addr_u, uint32_t addr_v, uint32_t addr_w,
+                                        bool min_lin, bool mag_lin, bool aniso, uint32_t border) {
         const MTLSamplerAddressMode au = ToMetalAddress(addr_u, border);
         const MTLSamplerAddressMode av = ToMetalAddress(addr_v, border);
-        if (linear && au == av) {
+        const MTLSamplerAddressMode aw = ToMetalAddress(addr_w, border);
+        if (min_lin && mag_lin && au == av && aw == MTLSamplerAddressModeClampToEdge) {
             if (au == MTLSamplerAddressModeClampToEdge) return (aniso && aniso_sampler_) ? aniso_sampler_ : sampler_;
             if (au == MTLSamplerAddressModeRepeat) return (aniso && aniso_wrap_sampler_) ? aniso_wrap_sampler_ : wrap_sampler_;
         }
-        const uint32_t key = (uint32_t(au) & 7u) | ((uint32_t(av) & 7u) << 3) |
-                             (linear ? 0x40u : 0u) | (aniso ? 0x80u : 0u);
+        const uint32_t key = (uint32_t(au) & 7u) | ((uint32_t(av) & 7u) << 3) | ((uint32_t(aw) & 7u) << 6) |
+                             (min_lin ? 0x200u : 0u) | (mag_lin ? 0x400u : 0u) | (aniso ? 0x800u : 0u);
         if (auto it = stage_samplers_.find(key); it != stage_samplers_.end()) return it->second;
         MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
-        sd.minFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-        sd.magFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.minFilter = min_lin ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.magFilter = mag_lin ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
         sd.sAddressMode = au;
         sd.tAddressMode = av;
+        sd.rAddressMode = aw;
         if (aniso) sd.maxAnisotropy = 8;
         id<MTLSamplerState> smp = [device_ newSamplerStateWithDescriptor:sd];
         stage_samplers_[key] = smp ? smp : sampler_;
@@ -2580,9 +2833,17 @@ private:
             }
         }
         if (!fi.depth && !is_bc && !d.cube && d.depth <= 1 && d.format != 0x24 && d.format != 0x25 && d.format != 0x0B) {
-            const uint64_t rkey = DepthKey(d.data, d.width, d.height);
-            if (auto it = color_rts_.find(rkey);
-                it != color_rts_.end() && it->second.tex && it->second.drawn &&
+            uint64_t rkey = DepthKey(d.data, d.width, d.height);
+            auto it = color_rts_.find(rkey);
+            if (it == color_rts_.end()) {
+                // Match d3d12.cpp SizedTargetKey (color targets keyed by VA): fall back to the
+                // most recently drawn color RT at the same guest VA if texture dimensions differ.
+                if (auto vit = color_rt_by_va_.find(d.data); vit != color_rt_by_va_.end()) {
+                    rkey = vit->second;
+                    it = color_rts_.find(rkey);
+                }
+            }
+            if (it != color_rts_.end() && it->second.tex && it->second.drawn &&
                 ColorTargetIsCurrent(it->second, d.data)) {
                 if (out_is_rt) *out_is_rt = true;
                 if (it->second.pending_clear) FlushColorClear(it->second);
@@ -2827,7 +3088,7 @@ private:
     uint32_t guest_height_ = 480;
     uint64_t last_rt_key_ = 0;
     std::unordered_map<uint64_t, ColorTarget> color_rts_;
-    std::unordered_set<uint32_t> color_rt_vas_;
+    std::unordered_map<uint32_t, uint64_t> color_rt_by_va_;
     std::unordered_map<uint64_t, DepthTarget> depth_rts_;
     std::unordered_map<uint64_t, DepthTarget> scratch_depth_rts_;
     std::unordered_map<uint32_t, id<MTLSamplerState>> stage_samplers_;
@@ -2909,6 +3170,24 @@ private:
     std::array<float, 4 + State::kHostCars * State::kHostCarStride> scene_host_{};
     bool scene_has_cars_ = false;
     uint64_t beam_done_frame_ = 0;
+
+    // In-game right-stick 360-degree chase camera orbit
+    float orbit_yaw_ = 0.0f;
+    float orbit_pitch_ = 0.0f;
+    double orbit_last_time_ = 0.0;
+    uint64_t orbit_updated_frame_ = 0;
+    bool orbit_active_ = false;
+    float orbit_v_orig_[16] = {};
+    float orbit_v_new_[16] = {};
+    bool orbit_v_valid_ = false;
+    std::array<std::array<float, 4>, 192> scratch_vsc_{};
+
+    // One-time light-volume RT diagnostics
+    uint32_t signed_rt_va_ = 0;
+    uint32_t signed_rt_write_logs_ = 0;
+    uint32_t signed_rt_read_logs_ = 0;
+    std::unordered_set<uint64_t> signed_rt_write_seen_;
+    std::unordered_set<uint64_t> signed_rt_read_seen_;
 
     id<MTLCommandBuffer> cmd_buf_ = nil;
     id<MTLRenderCommandEncoder> encoder_ = nil;

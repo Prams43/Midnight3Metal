@@ -180,7 +180,9 @@ static BOOL HasValidXbeHeader(NSString* path) {
     self.startTime = CACurrentMediaTime();
 
     NSString* tmpDir = NSTemporaryDirectory();
-    logx::Init(tmpDir ? [tmpDir UTF8String] : "/tmp", "mc3ios");
+    NSArray<NSString*>* initDocPaths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString* logDir = initDocPaths.firstObject ?: tmpDir;
+    logx::Init(logDir ? [logDir UTF8String] : "/tmp", "mc3ios");
     LOGI("MC3 iOS Host: UIKit app host started");
     InstallCrashHandler();
 

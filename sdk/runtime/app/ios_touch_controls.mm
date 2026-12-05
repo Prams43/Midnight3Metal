@@ -95,10 +95,8 @@ constexpr CGFloat kKnobRatio = 52.0 / 122.0;
 constexpr CGFloat kStickDeadzone = 0.05;
 
 constexpr CGFloat kSteerToggleX = 0.432;
-constexpr CGFloat kModeToggleDrivingX = 0.498;
-constexpr CGFloat kModeToggleMenuX = 0.432;
-constexpr CGFloat kHudGearX = 0.562;
-constexpr CGFloat kFpsPillX = 0.642;
+constexpr CGFloat kHudGearX = 0.498;
+constexpr CGFloat kFpsPillX = 0.578;
 constexpr CGFloat kTopBarY = 0.095;
 
 constexpr CGFloat kDefaultMinimapX = 0.140;
@@ -417,7 +415,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
 - (void)controlDown:(UIButton*)sender;
 - (void)controlUp:(UIButton*)sender;
 - (void)toggleSteerStyle:(UIButton*)sender;
-- (void)toggleManualMode:(UIButton*)sender;
 - (void)toggleEditMode:(UIButton*)sender;
 - (void)syncGameUiMode;
 - (void)releaseAllControls;
@@ -433,8 +430,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     std::array<UIButton*, kSteerArrowControls.size()> _steerArrowButtons;
     std::array<UIButton*, kMenuControls.size()> _menuButtons;
     UIButton* _steerToggleButton;
-    UIButton* _toMenuButton;
-    UIButton* _toDrivingButton;
     UIButton* _hudEditButton;
     UILabel* _fpsLabel;
     UILabel* _minimapPreviewLabel;
@@ -470,7 +465,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     uint32_t _fpsLastFrames;
     UiMode _lastAutoMode;
     UiMode _activeMode;
-    BOOL _manualOverride;
     BOOL _useArrowSteering;
 
     // Single-finger touch-drag on open screen space in Menu/Garage mode -> virtual right stick (360° orbit).
@@ -818,14 +812,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
                         x:kSteerToggleX y:kTopBarY baseW:44 baseH:38 baseRadius:10.0
                     style:ButtonStyle::TopPill hasIcon:steerIcon isDriving:YES isMenu:NO isGlobal:NO isButton:YES isFps:NO isMinimap:NO];
 
-    BOOL menuBtnIcon = NO;
-    _toMenuButton = [self makeUtilityButtonWithTitle:@"MENU" icon:"hud_menu" width:44 height:38
-                                              action:@selector(toggleManualMode:) outHasIcon:&menuBtnIcon];
-    [_drivingContainer addSubview:_toMenuButton];
-    [self registerItemKey:@"drv_menu_tog" displayName:@"MENU MODE" view:_toMenuButton
-                        x:kModeToggleDrivingX y:kTopBarY baseW:44 baseH:38 baseRadius:10.0
-                    style:ButtonStyle::TopPill hasIcon:menuBtnIcon isDriving:YES isMenu:NO isGlobal:NO isButton:YES isFps:NO isMinimap:NO];
-
     // Menu & Garage controls
     for (size_t i = 0; i < kMenuControls.size(); ++i) {
         const auto& spec = kMenuControls[i];
@@ -838,14 +824,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
                          view:btn x:spec.x y:spec.y baseW:spec.width baseH:spec.height baseRadius:spec.radius
                         style:spec.style hasIcon:hasIcon isDriving:NO isMenu:YES isGlobal:NO isButton:YES isFps:NO isMinimap:NO];
     }
-
-    BOOL driveBtnIcon = NO;
-    _toDrivingButton = [self makeUtilityButtonWithTitle:@"DRIVE" icon:"hud_steer_mode" width:44 height:38
-                                                 action:@selector(toggleManualMode:) outHasIcon:&driveBtnIcon];
-    [_menuContainer addSubview:_toDrivingButton];
-    [self registerItemKey:@"menu_drv_tog" displayName:@"DRIVE MODE" view:_toDrivingButton
-                        x:kModeToggleMenuX y:kTopBarY baseW:44 baseH:38 baseRadius:10.0
-                    style:ButtonStyle::TopPill hasIcon:driveBtnIcon isDriving:NO isMenu:YES isGlobal:NO isButton:YES isFps:NO isMinimap:NO];
 
     // Persistent HUD Editor button (visible in both Driving and Menu modes)
     BOOL gearIcon = NO;
@@ -882,7 +860,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
 
     _lastAutoMode = input::GetUiMode();
     _activeMode = _lastAutoMode;
-    _manualOverride = NO;
     _useArrowSteering = NO;
     _physicalControllerConnected = input::HasPhysicalController() ? YES : NO;
 
@@ -893,7 +870,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     [self pushMinimapConfigToGpu];
 
     __weak MC3TouchControlsView* weakSelf = self;
-    _modeTimer = [NSTimer scheduledTimerWithTimeInterval:0.15
+    _modeTimer = [NSTimer scheduledTimerWithTimeInterval:0.10
                                                  repeats:YES
                                                    block:^(NSTimer* _Nonnull timer) {
         (void)timer;
@@ -1169,6 +1146,9 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
         [self syncEditorControls];
     } else {
         [self saveHudPreferences];
+        // Restore live automatic game mode after editing either Driving or Menu layout.
+        _lastAutoMode = input::GetUiMode();
+        _activeMode = _lastAutoMode;
     }
     [self applyActiveModeAnimated:NO];
     [self refreshSelectionHighlight];
@@ -1182,7 +1162,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
 - (void)editorToggleMode:(UIButton*)sender {
     (void)sender;
     _selectedItem = nil;
-    _manualOverride = YES;
     _activeMode = (_activeMode == UiMode::Driving) ? UiMode::Menu : UiMode::Driving;
     [self applyActiveModeAnimated:YES];
     [self syncEditorControls];
@@ -1361,9 +1340,8 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     }
 
     const UiMode autoMode = input::GetUiMode();
-    if (autoMode != _lastAutoMode) {
+    if (autoMode != _lastAutoMode || _activeMode != autoMode) {
         _lastAutoMode = autoMode;
-        _manualOverride = NO;
         if (_activeMode != autoMode) {
             [self releaseAllControls];
             _activeMode = autoMode;
@@ -1380,14 +1358,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     _useArrowSteering = !_useArrowSteering;
     [self applySteerStyleVisibility];
     [self saveHudPreferences];
-}
-
-- (void)toggleManualMode:(UIButton*)sender {
-    (void)sender;
-    [self releaseAllControls];
-    _manualOverride = YES;
-    _activeMode = (_activeMode == UiMode::Driving) ? UiMode::Menu : UiMode::Driving;
-    [self applyActiveModeAnimated:YES];
 }
 
 - (void)layoutSubviews {

@@ -45,6 +45,8 @@ std::atomic<int16_t> g_virtual_lx{0};
 std::atomic<int16_t> g_virtual_ly{0};
 std::atomic<int16_t> g_virtual_rx{0};
 std::atomic<int16_t> g_virtual_ry{0};
+std::atomic<int16_t> g_polled_rx{0};
+std::atomic<int16_t> g_polled_ry{0};
 std::atomic<uint8_t> g_ui_mode{static_cast<uint8_t>(UiMode::Menu)};
 
 void AddPad(SDL_JoystickID id) {
@@ -291,6 +293,17 @@ void SetVirtualRightStick(float x, float y) {
     g_virtual_ry.store(to_axis(y), std::memory_order_relaxed);
 }
 
+void GetRightStick(float& x, float& y) {
+    int16_t rx = g_virtual_rx.load(std::memory_order_relaxed);
+    int16_t ry = g_virtual_ry.load(std::memory_order_relaxed);
+    if (rx == 0 && ry == 0) {
+        rx = g_polled_rx.load(std::memory_order_relaxed);
+        ry = g_polled_ry.load(std::memory_order_relaxed);
+    }
+    x = (rx < 0) ? (float(rx) / 32768.0f) : (float(rx) / 32767.0f);
+    y = (ry < 0) ? (float(ry) / 32768.0f) : (float(ry) / 32767.0f);
+}
+
 void SetUiMode(UiMode mode) {
     g_ui_mode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed);
 }
@@ -367,6 +380,8 @@ Pad Poll(int port) {
 #endif
         if (port == 0) {
             MergeVirtualControls(p);
+            g_polled_rx.store(p.rx, std::memory_order_relaxed);
+            g_polled_ry.store(p.ry, std::memory_order_relaxed);
 #ifdef _WIN32
             // Keep the host keyboard usable when SDL has claimed port 0 for a physical or virtual pad.
             // MC3's title screen consumes events produced from XInputGetState, so writing its translated
