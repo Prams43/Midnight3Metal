@@ -870,7 +870,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     [self pushMinimapConfigToGpu];
 
     __weak MC3TouchControlsView* weakSelf = self;
-    _modeTimer = [NSTimer scheduledTimerWithTimeInterval:0.10
+    _modeTimer = [NSTimer scheduledTimerWithTimeInterval:0.05
                                                  repeats:YES
                                                    block:^(NSTimer* _Nonnull timer) {
         (void)timer;

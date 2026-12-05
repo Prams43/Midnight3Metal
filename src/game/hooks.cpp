@@ -31,11 +31,32 @@ void LogActiveVoices(const char* tag);
 void LogDrivingSnapshot(const char* tag);
 }
 
+X86_EXTERN_FUNC(sub_0001D9B0);  // mcGame::ShouldRunPauseUpdateLoopOnly
+
 namespace {
 constexpr uint32_t kMcpxBase = 0xFE800000;
 constexpr uint32_t kMcpxSize = 0x00800000;
 std::chrono::steady_clock::time_point g_counter_start;
 uint32_t g_active_flash_self = 0;
+
+inline uint32_t CallGuestNoArgs(X86Context& ctx, uint8_t* base, void (*fn)(X86Context&, uint8_t*)) {
+    const uint32_t eax = ctx.eax, ecx = ctx.ecx, edx = ctx.edx, esp = ctx.esp;
+    const uint32_t cf = ctx.cf, zf = ctx.zf, sf = ctx.sf, of = ctx.of, pf = ctx.pf;
+    X86_PUSH32(0);
+    ctx.ecx = 0;
+    fn(ctx, base);
+    const uint32_t ret = ctx.eax;
+    ctx.eax = eax;
+    ctx.ecx = ecx;
+    ctx.edx = edx;
+    ctx.esp = esp;
+    ctx.cf = cf;
+    ctx.zf = zf;
+    ctx.sf = sf;
+    ctx.of = of;
+    ctx.pf = pf;
+    return ret;
+}
 
 uint32_t ApuGlobalSampleCounter() {
     // NV_PAPU_XGSCNT is a 10 MHz free-running counter in the existing
@@ -329,22 +350,46 @@ void Mc3MainLoopPadProbe(X86Context& ctx, uint8_t* base) {
     Mc3EnhancedTrafficTick(ctx, base);
 
     // Report UI mode to touch overlays (iOS native racing vs menu/garage/pause HUD).
-    // State 2 is active driving/racing; 0x4B2D48 is the scaled simulation dt (0 while paused).
+    // State 2 remains set while the pause menu or GPS map is open; match MC3's native
+    // simulation pause gate (gGameState+9 and sub_0001D9B0 ShouldRunPauseUpdateLoopOnly)
+    // in addition to scaled simulation dt (0x4B2D48) so pressing START/PAUSE switches
+    // immediately to Menu HUD and resuming switches back to Driving HUD.
     {
         static uint32_t zero_dt_ticks = 0;
         static uint32_t drive_ticks = 0;
+        static int last_ui_mode = -1;
         const bool in_world = (ctx.eax == 2);
+        bool pause_flag = false;
+        bool pause_loop = false;
+        if (in_world && base) {
+            if (mem::IsCommitted(0x557ED0)) {
+                const uint32_t state_obj = X86_MEM32(0x557ED0);
+                if (state_obj >= 0x80000000u && state_obj + 16 < mem::PhysicalEnd() &&
+                    mem::IsCommitted(state_obj + 9)) {
+                    pause_flag = (X86_MEM8(state_obj + 9) != 0);
+                }
+            }
+            pause_loop = (CallGuestNoArgs(ctx, base, sub_0001D9B0) & 0xFFu) != 0;
+        }
+        const bool paused_overlay = pause_flag || pause_loop;
         const float sim_dt = (in_world && mem::IsCommitted(0x4B2D48)) ? X86_MEMF32(0x4B2D48) : 0.0f;
-        if (in_world && sim_dt > 0.0f) {
+        input::UiMode target_mode = input::GetUiMode();
+        if (in_world && !paused_overlay && sim_dt > 0.0f) {
             zero_dt_ticks = 0;
-            input::SetUiMode(input::UiMode::Driving);
+            target_mode = input::UiMode::Driving;
             ++drive_ticks;
             if (drive_ticks == 300) dsound::LogDrivingSnapshot("drive+5s");
             else if (drive_ticks == 900) dsound::LogDrivingSnapshot("drive+15s");
-        } else {
-            if (!in_world || ++zero_dt_ticks >= 4) {
-                input::SetUiMode(input::UiMode::Menu);
-            }
+        } else if (!in_world || paused_overlay || ++zero_dt_ticks >= 4) {
+            target_mode = input::UiMode::Menu;
+        }
+        input::SetUiMode(target_mode);
+        const int mode_int = static_cast<int>(target_mode);
+        if (mode_int != last_ui_mode) {
+            last_ui_mode = mode_int;
+            LOGR("MC3: ui_mode -> %s (state=%u pause_flag=%u pause_loop=%u dt=%.4f)",
+                 target_mode == input::UiMode::Driving ? "Driving" : "Menu",
+                 ctx.eax, unsigned(pause_flag), unsigned(pause_loop), sim_dt);
         }
     }
 

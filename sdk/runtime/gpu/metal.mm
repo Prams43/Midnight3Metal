@@ -527,6 +527,10 @@ public:
         for (uint32_t i = 0; i < kRingCount; ++i) {
             ring_buf_[i] = [device_ newBufferWithLength:kRingSize options:ring_opts];
             ring_ptr_[i] = ring_buf_[i] ? static_cast<uint8_t*>([ring_buf_[i] contents]) : nullptr;
+            vis_buf_[i] = [device_ newBufferWithLength:kVisQueries * sizeof(uint64_t)
+                                               options:MTLResourceStorageModeShared];
+            vis_ptr_[i] = vis_buf_[i] ? static_cast<uint64_t*>([vis_buf_[i] contents]) : nullptr;
+            if (vis_ptr_[i]) std::memset(vis_ptr_[i], 0, kVisQueries * sizeof(uint64_t));
         }
         vsc_dummy_buf_ = [device_ newBufferWithLength:sizeof(State::vsc) options:MTLResourceStorageModeShared];
         if (vsc_dummy_buf_) {
@@ -620,6 +624,11 @@ public:
             bool handled_z = false;
 
             if (clear_c) {
+                if (signed_rt_va_ && rt_va == signed_rt_va_ && signed_rt_clear_logs_ < 4) {
+                    ++signed_rt_clear_logs_;
+                    LOGR("metal: LightRT CLEAR #%u rt=%08X (%ux%u) flags=%X mask=%X col=%08X full=%d",
+                         signed_rt_clear_logs_, rt_va, w, h, flags, mask, color, int(full_rect));
+                }
                 auto& ct = EnsureColorTarget(rt_va, w, h);
                 if (full_rect && mask == 0xF) {
                     ct.clear_color = MTLClearColorMake(r_f, g_f, b_f, a_f);
@@ -658,6 +667,8 @@ public:
                             id<MTLRenderCommandEncoder> enc = [cmd_buf_ renderCommandEncoderWithDescriptor:pass];
                             if (enc) {
                                 [enc setRenderPipelineState:pso];
+                                [enc setCullMode:MTLCullModeNone];
+                                [enc setDepthClipMode:MTLDepthClipModeClamp];
                                 if (also_z) {
                                     id<MTLDepthStencilState> dss = GetDepthStencil(true, true, 8 /* ALWAYS */);
                                     if (dss) [enc setDepthStencilState:dss];
@@ -717,6 +728,8 @@ public:
                             id<MTLRenderCommandEncoder> enc = [cmd_buf_ renderCommandEncoderWithDescriptor:pass];
                             if (enc) {
                                 [enc setRenderPipelineState:pso];
+                                [enc setCullMode:MTLCullModeNone];
+                                [enc setDepthClipMode:MTLDepthClipModeClamp];
                                 id<MTLDepthStencilState> dss = GetDepthStencil(true, true, 8 /* ALWAYS */);
                                 if (dss) [enc setDepthStencilState:dss];
                                 float col4[4] = {0, 0, 0, 0};
@@ -1047,6 +1060,7 @@ public:
                 vs_hash = Hash(&fk, sizeof(fk),
                                uint64_t(supplied_regs) | (uint64_t(a.pretransformed) << 16) | 0x5653464600000000ull);
             }
+            if (signed_op) vs_hash ^= 0x5349474E45445653ull;
             if (auto it = vs_cache_.find(vs_hash); it != vs_cache_.end()) {
                 active_vs = it->second;
             } else {
@@ -1054,7 +1068,7 @@ public:
                     ? VertexProgramHlsl(s.vs->program, supplied_regs, 0)
                     : FixedVertexHlsl(supplied_regs, a.pretransformed, 0, fk);
                 std::string vs_msl = TranslateVertexHlslToMsl(vs_hlsl, supplied_regs);
-                active_vs = GetOrCompileFunction(vs_hash, vs_msl, @"vs_main", vs_cache_);
+                active_vs = GetOrCompileFunction(vs_hash, vs_msl, @"vs_main", vs_cache_, signed_op != 0);
             }
 
             ps_hash = Hash(&pk, sizeof(pk));
@@ -1298,6 +1312,15 @@ public:
                 bound_cull_valid_ = true;
             }
 
+            // Clamp depth when depth testing is disabled so pretransformed/XYZRHW fullscreen quads
+            // (such as MC3's light-volume alpha doubling and color fill passes) are never depth-clipped.
+            const MTLDepthClipMode want_clip = z_en ? MTLDepthClipModeClip : MTLDepthClipModeClamp;
+            if (!bound_depth_clip_valid_ || bound_depth_clip_ != want_clip) {
+                [encoder_ setDepthClipMode:want_clip];
+                bound_depth_clip_ = want_clip;
+                bound_depth_clip_valid_ = true;
+            }
+
             float depth_bias = 0.0f;
             float depth_slope = 0.0f;
             if (a.topology == Topology::Triangles && s.simple[kMSolidOffsetEnable / 4]) {
@@ -1307,7 +1330,8 @@ public:
                 const float zscale = (s.zscale > 0.0f) ? s.zscale : 16777215.0f;
                 depth_bias = raw_off * (16777215.0f / zscale);
                 depth_slope = raw_slope * (float(phys_w) / float(target_w));
-            } else if (a.topology == Topology::Triangles && s.rs[kRsZBias] != 0) {
+            } else if (a.topology == Topology::Triangles && s.rs[kRsZBias] != 0 && !signed_op &&
+                       (z_fn == 0x201u || z_fn == 0x203u || z_fn == 2u || z_fn == 4u)) {
                 depth_bias = -float(std::min<uint32_t>(s.rs[kRsZBias], 16u)) * 2.0f;
             }
             if (!bound_bias_valid_ || bound_depth_bias_ != depth_bias || bound_depth_slope_ != depth_slope) {
@@ -1458,7 +1482,25 @@ public:
                 [encoder_ drawPrimitives:mtl_prim vertexStart:0 vertexCount:a.draw_count];
             }
         };
+        const bool count_vis = (s.simple[kMCountEnable >> 2] != 0) &&
+                               vis_buf_[ring_idx_] != nil && vis_next_ < kVisQueries;
+        if (count_vis) {
+            const uint32_t q = vis_next_++;
+            [encoder_ setVisibilityResultMode:MTLVisibilityResultModeCounting
+                                       offset:NSUInteger(q) * sizeof(uint64_t)];
+            vis_counting_ = true;
+            const float spp = (float(phys_w) * float(phys_h)) /
+                              (float(std::max(target_w, 1u)) * float(std::max(target_h, 1u)));
+            counted_.push_back(VisQuery{q, spp});
+        } else if (vis_counting_) {
+            [encoder_ setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+            vis_counting_ = false;
+        }
         emit_draw();
+        if (count_vis) {
+            [encoder_ setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+            vis_counting_ = false;
+        }
 
         // Two-pass signed blend (NV2A ADD_SIGNED 0xF006 / REVSUBTRACT_SIGNED 0xF005):
         // Pass 1 handled non-negative signed bytes [0..127]; Pass 2 handles negative bytes [128..255]
@@ -1501,10 +1543,18 @@ public:
                                      (uint64_t(s.ps ? 1 : 0) << 8) | uint64_t(s.rs[kRsCullMode] & 0xFF);
                 if (signed_rt_write_seen_.insert(sig).second) {
                     ++signed_rt_write_logs_;
-                    LOGR("metal: LightRT WRITE #%u rt=%08X (%ux%u) b=%d(%X/%X op=%X) cw=%X z=%d/%d/%X cull=%X ps=%d vs=%X tf=%08X bc=%08X",
-                         signed_rt_write_logs_, rt_va, target_w, target_h, int(blend_on), src_b, dst_b, blend_op,
-                         cw_raw, int(z_en), int(z_wr), z_fn, s.rs[kRsCullMode], s.ps ? 1 : 0, s.vs_handle,
-                         s.rs[kRsTextureFactor], s.simple[kMBlendColor / 4]);
+                    float p0[4] = {}, c0[4] = {1, 1, 1, 1};
+                    RegSrc s0{}, s3{};
+                    if (build_reg(0, s0)) ReadReg(s0, 0, has_conv, conv_ptr, reg_count, p0);
+                    if (build_reg(3, s3)) ReadReg(s3, 0, has_conv, conv_ptr, reg_count, c0);
+                    const auto& ts0 = s.tss[0];
+                    LOGR("metal: LightRT WRITE #%u rt=%08X (%ux%u) prim=%u cnt=%u regs=%04X b=%d(%X/%X op=%X) cw=%X z=%d/%d/%X cull=%X ps=%d vs=%X tf=%08X tss0=%u/%u/%u|%u/%u/%u tex0=%08X v0=(%.1f,%.1f,%.3f,%.2f) c0=(%.2f,%.2f,%.2f,%.2f)",
+                         signed_rt_write_logs_, rt_va, target_w, target_h, prim, count, unsigned(a.regs),
+                         int(blend_on), src_b, dst_b, blend_op, cw_raw, int(z_en), int(z_wr), z_fn,
+                         s.rs[kRsCullMode], s.ps ? 1 : 0, s.vs_handle, s.rs[kRsTextureFactor],
+                         ts0[kTssColorOp], ts0[kTssColorArg1], ts0[kTssColorArg2],
+                         ts0[kTssAlphaOp], ts0[kTssAlphaArg1], ts0[kTssAlphaArg2], s.textures[0],
+                         p0[0], p0[1], p0[2], p0[3], c0[0], c0[1], c0[2], c0[3]);
                 }
             }
             for (int t = 0; t < 4; ++t) {
@@ -1630,11 +1680,7 @@ public:
                 }
                 [cmd_buf_ presentDrawable:drawable];
             }
-            if (cmd_buf_) {
-                [cmd_buf_ commit];
-                last_cmd_buf_ = cmd_buf_;
-                cmd_buf_ = nil;
-            }
+            CommitCommandBuffer();
             ++frame_id_;
             scene_rt_va_ = 0;
             scene_has_cars_ = false;
@@ -1656,11 +1702,7 @@ public:
         const uint64_t t0 = hitch::NowUs();
         @autoreleasepool {
             EndEncoder();
-            if (cmd_buf_) {
-                [cmd_buf_ commit];
-                last_cmd_buf_ = cmd_buf_;
-                cmd_buf_ = nil;
-            }
+            CommitCommandBuffer();
             if (last_cmd_buf_) {
                 [last_cmd_buf_ waitUntilCompleted];
                 last_cmd_buf_ = nil;
@@ -1671,13 +1713,21 @@ public:
 
     void SetGamma(const uint8_t*) override {}
 
+    void ClearReport() override {
+        counted_.clear();
+    }
+
     void GetReport(uint32_t report) override {
         if (!report) return;
-        kernel::W32(report + 0, 1);
-        kernel::W32(report + 4, 0);
-        kernel::W32(report + 8, 0);
-        std::atomic_thread_fence(std::memory_order_release);
-        kernel::W32(report + 12, 0);
+        if (!cmd_buf_ || counted_.empty()) {
+            kernel::W32(report + 0, uint32_t(frame_id_));
+            kernel::W32(report + 4, 0);
+            kernel::W32(report + 8, 0);
+            std::atomic_thread_fence(std::memory_order_release);
+            kernel::W32(report + 12, 0);
+            return;
+        }
+        pending_reports_.push_back(PendingReport{report, uint32_t(frame_id_), ring_idx_, counted_});
     }
 
 private:
@@ -2315,6 +2365,8 @@ private:
             id<MTLRenderCommandEncoder> enc = [cmd_buf_ renderCommandEncoderWithDescriptor:pass];
             if (enc) {
                 [enc setRenderPipelineState:depth_copy_pso_];
+                [enc setCullMode:MTLCullModeNone];
+                [enc setDepthClipMode:MTLDepthClipModeClamp];
                 id<MTLDepthStencilState> dss = GetDepthStencil(true, true, 8 /* ALWAYS */);
                 if (dss) [enc setDepthStencilState:dss];
                 [enc setFragmentTexture:src.tex atIndex:0];
@@ -2658,8 +2710,10 @@ private:
         bound_blend_color_valid_ = false;
         bound_vsc_valid_ = false;
         bound_cull_valid_ = false;
+        bound_depth_clip_valid_ = false;
         bound_bias_valid_ = false;
         bound_stencil_ref_valid_ = false;
+        vis_counting_ = false;
     }
 
     bool AllocateRing(const void* data, size_t bytes, size_t align, __strong id<MTLBuffer>& out_buf, NSUInteger& out_off) {
@@ -2695,19 +2749,61 @@ private:
             dispatch_semaphore_wait(frame_sem_, DISPATCH_TIME_FOREVER);
             ring_idx_ = (ring_idx_ + 1) % kRingCount;
             ring_off_ = 0;
+            vis_next_ = 0;
+            if (vis_ptr_[ring_idx_]) {
+                std::memset(vis_ptr_[ring_idx_], 0, kVisQueries * sizeof(uint64_t));
+            }
         }
         cmd_buf_ = [queue_ commandBuffer];
         if (!cmd_buf_) {
             if (frame_sem_) dispatch_semaphore_signal(frame_sem_);
             return false;
         }
-        if (frame_sem_) {
-            dispatch_semaphore_t sem = frame_sem_;
-            [cmd_buf_ addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
-                dispatch_semaphore_signal(sem);
-            }];
-        }
         return true;
+    }
+
+    void CommitCommandBuffer() {
+        if (!cmd_buf_) return;
+        dispatch_semaphore_t sem = frame_sem_;
+        const uint32_t cb_ring = ring_idx_;
+        id<MTLBuffer> vis_buf = vis_buf_[cb_ring];
+        const uint64_t* vis_ptr = vis_ptr_[cb_ring];
+        std::shared_ptr<std::vector<PendingReport>> reports;
+        if (!pending_reports_.empty()) {
+            reports = std::make_shared<std::vector<PendingReport>>(std::move(pending_reports_));
+            pending_reports_.clear();
+        }
+        counted_.clear();
+        [cmd_buf_ addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
+            (void)vis_buf;
+            if (reports && vis_ptr) {
+                static std::atomic<bool> logged_vis{false};
+                for (const PendingReport& r : *reports) {
+                    double pixels = 0.0;
+                    for (const VisQuery& q : r.queries) {
+                        if (q.index < kVisQueries && q.samples_per_pixel > 0.0f) {
+                            pixels += double(vis_ptr[q.index]) / double(q.samples_per_pixel);
+                        }
+                    }
+                    const uint32_t cnt = uint32_t(std::lround(pixels));
+                    if (cnt > 0 && !logged_vis.exchange(true, std::memory_order_relaxed)) {
+                        LOGR("metal: VisibilityReport first non-zero count=%u (queries=%zu va=%08X)",
+                             cnt, r.queries.size(), r.va);
+                    }
+                    if (r.va && mem::IsCommitted(r.va) && mem::IsCommitted(r.va + 15)) {
+                        kernel::W32(r.va + 0, r.frame);
+                        kernel::W32(r.va + 4, 0);
+                        kernel::W32(r.va + 8, cnt);
+                        std::atomic_thread_fence(std::memory_order_release);
+                        kernel::W32(r.va + 12, 0);
+                    }
+                }
+            }
+            if (sem) dispatch_semaphore_signal(sem);
+        }];
+        [cmd_buf_ commit];
+        last_cmd_buf_ = cmd_buf_;
+        cmd_buf_ = nil;
     }
 
     void FlushColorClear(ColorTarget& ct) {
@@ -2760,9 +2856,20 @@ private:
         case 2: return MTLSamplerAddressModeMirrorRepeat;
         case 3:
         case 5: return MTLSamplerAddressModeClampToEdge;
-        case 4: return (border_color == 0u) ? MTLSamplerAddressModeClampToZero : MTLSamplerAddressModeClampToEdge;
+        case 4:
+            if (@available(iOS 14.0, *)) {
+                return MTLSamplerAddressModeClampToBorderColor;
+            }
+            return (border_color == 0u) ? MTLSamplerAddressModeClampToZero : MTLSamplerAddressModeClampToEdge;
         default: return MTLSamplerAddressModeRepeat;
         }
+    }
+
+    static uint32_t BorderColorBucket(uint32_t border) {
+        const uint32_t a = (border >> 24) & 0xFFu;
+        if (a < 128u) return 0u;  // TransparentBlack
+        const uint32_t rgb = ((border >> 16) & 0xFFu) + ((border >> 8) & 0xFFu) + (border & 0xFFu);
+        return (rgb >= 384u) ? 2u : 1u;  // 2=OpaqueWhite, 1=OpaqueBlack
     }
 
     id<MTLSamplerState> GetStageSampler(uint32_t addr_u, uint32_t addr_v, uint32_t addr_w,
@@ -2774,8 +2881,11 @@ private:
             if (au == MTLSamplerAddressModeClampToEdge) return (aniso && aniso_sampler_) ? aniso_sampler_ : sampler_;
             if (au == MTLSamplerAddressModeRepeat) return (aniso && aniso_wrap_sampler_) ? aniso_wrap_sampler_ : wrap_sampler_;
         }
+        const bool uses_border = (addr_u == 4u || addr_v == 4u || addr_w == 4u);
+        const uint32_t b_bucket = uses_border ? BorderColorBucket(border) : 0u;
         const uint32_t key = (uint32_t(au) & 7u) | ((uint32_t(av) & 7u) << 3) | ((uint32_t(aw) & 7u) << 6) |
-                             (min_lin ? 0x200u : 0u) | (mag_lin ? 0x400u : 0u) | (aniso ? 0x800u : 0u);
+                             (min_lin ? 0x200u : 0u) | (mag_lin ? 0x400u : 0u) | (aniso ? 0x800u : 0u) |
+                             ((b_bucket & 3u) << 12);
         if (auto it = stage_samplers_.find(key); it != stage_samplers_.end()) return it->second;
         MTLSamplerDescriptor* sd = [[MTLSamplerDescriptor alloc] init];
         sd.minFilter = min_lin ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
@@ -2783,6 +2893,13 @@ private:
         sd.sAddressMode = au;
         sd.tAddressMode = av;
         sd.rAddressMode = aw;
+        if (uses_border) {
+            if (@available(iOS 14.0, *)) {
+                sd.borderColor = (b_bucket == 2u) ? MTLSamplerBorderColorOpaqueWhite
+                               : (b_bucket == 1u) ? MTLSamplerBorderColorOpaqueBlack
+                                                  : MTLSamplerBorderColorTransparentBlack;
+            }
+        }
         if (aniso) sd.maxAnisotropy = 8;
         id<MTLSamplerState> smp = [device_ newSamplerStateWithDescriptor:sd];
         stage_samplers_[key] = smp ? smp : sampler_;
@@ -3062,6 +3179,9 @@ private:
             pass.stencilAttachment.loadAction = dt.pending_stencil_clear ? MTLLoadActionClear : MTLLoadActionLoad;
             pass.stencilAttachment.clearStencil = dt.clear_stencil;
             pass.stencilAttachment.storeAction = MTLStoreActionStore;
+            if (vis_buf_[ring_idx_]) {
+                pass.visibilityResultBuffer = vis_buf_[ring_idx_];
+            }
             encoder_ = [cmd_buf_ renderCommandEncoderWithDescriptor:pass];
         }
         if (!encoder_) return false;
@@ -3083,6 +3203,18 @@ private:
 
     static constexpr uint32_t kRingCount = 3;
     static constexpr size_t kRingSize = 8 * 1024 * 1024;
+    static constexpr uint32_t kVisQueries = 2048;
+
+    struct VisQuery {
+        uint32_t index = 0;
+        float samples_per_pixel = 1.0f;
+    };
+    struct PendingReport {
+        uint32_t va = 0;
+        uint32_t frame = 0;
+        uint32_t ring_idx = 0;
+        std::vector<VisQuery> queries;
+    };
 
     uint32_t guest_width_ = 640;
     uint32_t guest_height_ = 480;
@@ -3126,6 +3258,12 @@ private:
     dispatch_semaphore_t frame_sem_ = nil;
     id<MTLBuffer> ring_buf_[kRingCount] = {};
     uint8_t* ring_ptr_[kRingCount] = {};
+    id<MTLBuffer> vis_buf_[kRingCount] = {};
+    uint64_t* vis_ptr_[kRingCount] = {};
+    uint32_t vis_next_ = 0;
+    bool vis_counting_ = false;
+    std::vector<VisQuery> counted_;
+    std::vector<PendingReport> pending_reports_;
     uint32_t ring_idx_ = 0;
     size_t ring_off_ = 0;
     id<MTLBuffer> vsc_dummy_buf_ = nil;
@@ -3154,6 +3292,8 @@ private:
     MTLCullMode bound_cull_ = MTLCullModeNone;
     MTLWinding bound_winding_ = MTLWindingClockwise;
     bool bound_cull_valid_ = false;
+    MTLDepthClipMode bound_depth_clip_ = MTLDepthClipModeClip;
+    bool bound_depth_clip_valid_ = false;
     float bound_depth_bias_ = 0.0f;
     float bound_depth_slope_ = 0.0f;
     bool bound_bias_valid_ = false;
@@ -3184,6 +3324,7 @@ private:
 
     // One-time light-volume RT diagnostics
     uint32_t signed_rt_va_ = 0;
+    uint32_t signed_rt_clear_logs_ = 0;
     uint32_t signed_rt_write_logs_ = 0;
     uint32_t signed_rt_read_logs_ = 0;
     std::unordered_set<uint64_t> signed_rt_write_seen_;
