@@ -663,7 +663,6 @@ static BOOL HasValidXbeHeader(NSString* path) {
     _steerSeg.selectedSegmentIndex = 0;
     _fpsCounterSwitch.on = YES;
     _audioSwitch.on = YES;
-    gpu::SetUnderglowNeon(1);
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:kHudPrefsKey];
     [self applyAndSaveLauncherSettings];
 }

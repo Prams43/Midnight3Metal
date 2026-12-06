@@ -151,25 +151,6 @@ UIColor* BorderColorForStyle(ButtonStyle style) {
     }
 }
 
-constexpr NSUInteger kNeonPresetCount = 11;
-
-NSString* NeonPresetTitle(NSUInteger preset) {
-    static NSString* const kNames[kNeonPresetCount] = {
-        @"NEON:OFF",
-        @"NEON:CYAN",
-        @"NEON:GREEN",
-        @"NEON:BLUE",
-        @"NEON:RED",
-        @"NEON:PURPLE",
-        @"NEON:PINK",
-        @"NEON:YELLOW",
-        @"NEON:ORANGE",
-        @"NEON:WHITE",
-        @"NEON:RGB",
-    };
-    return kNames[preset % kNeonPresetCount];
-}
-
 BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallbackTitle,
                         ButtonStyle style, CGFloat width, CGFloat height, CGFloat radius) {
     UIImage* iconImg = LoadHudIcon(iconName);
@@ -464,7 +445,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     BOOL _showFps;
     BOOL _showMinimap;
     BOOL _minimapCustom;
-    NSUInteger _neonPreset;
 
     // Floating in-game HUD & Minimap editor UI (English)
     MC3HudEditOverlayView* _editOverlay;
@@ -475,7 +455,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     UIButton* _editorMapBtn;
     UIButton* _editorFpsBtn;
     UIButton* _editorAllBtn;
-    UIButton* _editorNeonBtn;
     UISlider* _sizeSlider;
     UILabel* _sizeValueLabel;
     UISlider* _opacitySlider;
@@ -646,12 +625,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
                                            action:@selector(editorSelectAll:)];
     [_editorPanel addSubview:_editorAllBtn];
 
-    _editorNeonBtn = [self makeEditorPillWithTitle:NeonPresetTitle(_neonPreset)
-                                                bg:neutralBg
-                                            border:neutralBorder
-                                            action:@selector(editorCycleNeon:)];
-    [_editorPanel addSubview:_editorNeonBtn];
-
     _sizeValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     _sizeValueLabel.text = @"ALL SIZE 100%";
     _sizeValueLabel.textColor = [UIColor colorWithWhite:0.94 alpha:1.0];
@@ -722,12 +695,10 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     const CGFloat row2Y = 48.0;
     const CGFloat row2H = 34.0;
     const CGFloat allW = 36.0;
-    const CGFloat neonW = 78.0;
-    const CGFloat halfW = (innerW - allW - neonW - gap * 3.0) * 0.5;
+    const CGFloat halfW = (innerW - allW - gap * 2.0) * 0.5;
 
     _editorAllBtn.frame = CGRectMake(pad, row2Y + 3.0, allW, 28.0);
-    _editorNeonBtn.frame = CGRectMake(pad + allW + gap, row2Y + 3.0, neonW, 28.0);
-    const CGFloat s1X = pad + allW + gap + neonW + gap;
+    const CGFloat s1X = pad + allW + gap;
     _sizeValueLabel.frame = CGRectMake(s1X, row2Y - 4.0, halfW, 14.0);
     _sizeSlider.frame = CGRectMake(s1X, row2Y + 10.0, halfW, row2H - 10.0);
 
@@ -755,7 +726,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     _showFps = YES;
     _showMinimap = YES;
     _minimapCustom = NO;
-    _neonPreset = 1;
     _editMode = NO;
 
     _drivingContainer = [[UIView alloc] initWithFrame:self.bounds];
@@ -894,7 +864,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     _physicalControllerConnected = input::HasPhysicalController() ? YES : NO;
 
     [self loadHudPreferences];
-    gpu::SetUnderglowNeon(static_cast<uint32_t>(_neonPreset));
     [self applySteerStyleVisibility];
     [self applyActiveModeAnimated:NO];
     [self updateFpsVisibility];
@@ -955,11 +924,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     if ([mmY isKindOfClass:[NSNumber class]] && std::isfinite(mmY.doubleValue)) {
         _minimapItem.y = std::clamp<CGFloat>(mmY.doubleValue, 0.12, 0.88);
     }
-    NSNumber* neon = saved[@"neonPreset"];
-    if ([neon isKindOfClass:[NSNumber class]]) {
-        _neonPreset = static_cast<NSUInteger>(
-            std::clamp<NSInteger>(neon.integerValue, 0, static_cast<NSInteger>(kNeonPresetCount - 1)));
-    }
 
     NSDictionary* itemsMap = saved[@"items"];
     if ([itemsMap isKindOfClass:[NSDictionary class]]) {
@@ -1001,7 +965,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
         @"minimapCustom": @(_minimapCustom),
         @"minimapX": @(_minimapItem.x),
         @"minimapY": @(_minimapItem.y),
-        @"neonPreset": @(_neonPreset),
         @"items": itemsMap,
     };
     [[NSUserDefaults standardUserDefaults] setObject:cfg forKey:kHudPrefsKey];
@@ -1136,7 +1099,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     [_editorSteerBtn setTitle:(_useArrowSteering ? @"ARROWS" : @"STICK") forState:UIControlStateNormal];
     [_editorMapBtn setTitle:(_showMinimap ? @"MAP:ON" : @"MAP:OFF") forState:UIControlStateNormal];
     [_editorFpsBtn setTitle:(_showFps ? @"FPS:ON" : @"FPS:OFF") forState:UIControlStateNormal];
-    [_editorNeonBtn setTitle:NeonPresetTitle(_neonPreset) forState:UIControlStateNormal];
 
     if (_selectedItem && _selectedItem.isMinimap) {
         _editorTargetLabel.text = @"MINIMAP";
@@ -1248,14 +1210,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     [self refreshSelectionHighlight];
 }
 
-- (void)editorCycleNeon:(UIButton*)sender {
-    (void)sender;
-    _neonPreset = (_neonPreset + 1) % kNeonPresetCount;
-    gpu::SetUnderglowNeon(static_cast<uint32_t>(_neonPreset));
-    [self saveHudPreferences];
-    [self syncEditorControls];
-}
-
 - (void)editorResetLayout:(UIButton*)sender {
     (void)sender;
     _globalScale = 1.0;
@@ -1263,8 +1217,6 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     _showFps = YES;
     _showMinimap = YES;
     _minimapCustom = NO;
-    _neonPreset = 1;
-    gpu::SetUnderglowNeon(static_cast<uint32_t>(_neonPreset));
     for (MC3HudItem* item in _items) {
         item.x = item.defaultX;
         item.y = item.defaultY;

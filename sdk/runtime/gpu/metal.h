@@ -23,11 +23,6 @@ bool GetMotionBlurEnabled();
 void SetTargetFps(uint32_t fps);  // 60 or 30
 uint32_t GetTargetFps();
 
-// Real-time 3D depth-projected vehicle underglow neon preset:
-// 0=Off, 1=Cyan, 2=Green, 3=Blue, 4=Red, 5=Purple, 6=Pink, 7=Yellow, 8=Orange, 9=White, 10=Rainbow
-void SetUnderglowNeon(uint32_t preset);
-uint32_t GetUnderglowNeon();
-
 // In-game Xbox minimap placement (normalized center 0..1 on screen, or default Xbox bottom-left).
 struct MinimapConfig {
     bool visible = true;
