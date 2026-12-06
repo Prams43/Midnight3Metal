@@ -393,6 +393,35 @@ void Mc3MainLoopPadProbe(X86Context& ctx, uint8_t* base) {
         }
     }
 
+    // Track changes to the active garage mcCarConfig (0x53F810 + slot*0x108) while in Garage
+    // so neon/paint field offsets are recorded cleanly in the diagnostic log.
+    if (ctx.eax == 5 && base && mem::IsCommitted(0x53F2FE) && mem::IsCommitted(0x53F810)) {
+        static uint16_t last_slot = 0xFFFFu;
+        static uint32_t last_cfg[0x108 / 4] = {};
+        static uint32_t diff_logs = 0;
+        const uint16_t slot = X86_MEM16(0x53F2FE);
+        const uint32_t addr = 0x53F810u + uint32_t(slot) * 0x108u;
+        if (slot < 32u && mem::IsCommitted(addr) && mem::IsCommitted(addr + 0x104u)) {
+            uint32_t cur[0x108 / 4];
+            std::memcpy(cur, base + addr, sizeof(cur));
+            if (slot != last_slot) {
+                last_slot = slot;
+                std::memcpy(last_cfg, cur, sizeof(cur));
+            } else if (diff_logs < 24u) {
+                for (uint32_t i = 0; i < 0x108u / 4u; ++i) {
+                    if (cur[i] != last_cfg[i]) {
+                        if (diff_logs < 24u) {
+                            ++diff_logs;
+                            LOGR("MC3: carcfg[%u] +0x%02X: %08X -> %08X",
+                                 unsigned(slot), unsigned(i * 4u), last_cfg[i], cur[i]);
+                        }
+                        last_cfg[i] = cur[i];
+                    }
+                }
+            }
+        }
+    }
+
     // These raw pad buffers only bootstrap the pre-game screens. During
     // gameplay the normal pad poll owns both current and previous buttons;
     // rewriting them here can consume Start before the pause handler sees it.

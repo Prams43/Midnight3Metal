@@ -46,10 +46,24 @@ uint32_t GuestU32(uint32_t va) {
 struct KnownAnchor {
     uint32_t owner = 0, descriptor = 0, name_va = 0;
     const mc3::headlights::Anchor* anchor = nullptr;
+    bool is_bike = false;
 };
 std::unordered_map<uint32_t, KnownAnchor> g_anchors;  // by Matrix34 address
 
-const mc3::headlights::Anchor* CarHeadlightAnchor(uint32_t matrix) {
+bool IsBikeModelName(std::string_view n) {
+    static constexpr std::string_view kBikeTokens[] = {
+        "zx12", "ninja", "999r", "ducati", "monster", "ss1000", "cbr", "gsxr", "hayabusa",
+        "mille", "aprilia", "r1", "y2k", "chopper", "westcoast", "hotmatch", "f4_", "bike",
+        "yamaha", "kawasaki", "suzuki", "honda_c", "cfl", "eldiablo", "skully", "d_lux",
+    };
+    for (std::string_view tok : kBikeTokens) {
+        if (n.find(tok) != std::string_view::npos) return true;
+    }
+    return false;
+}
+
+const mc3::headlights::Anchor* CarHeadlightAnchor(uint32_t matrix, bool* out_is_bike = nullptr) {
+    if (out_is_bike) *out_is_bike = false;
     // vehCar+0x40 owns the mcCar. Its +0x50 model descriptor stores a pointer
     // to the vp_* resource name at +0x04. The reverse +0x1C link prevents
     // accidentally matching an unrelated or recycled allocation.
@@ -60,8 +74,11 @@ const mc3::headlights::Anchor* CarHeadlightAnchor(uint32_t matrix) {
     const uint32_t name_va = GuestU32(descriptor + 0x04);
     if (!Guest(name_va)) return nullptr;
     KnownAnchor& known = g_anchors[matrix];
-    if (known.owner == owner && known.descriptor == descriptor && known.name_va == name_va) return known.anchor;
-    known = {owner, descriptor, name_va, nullptr};
+    if (known.owner == owner && known.descriptor == descriptor && known.name_va == name_va) {
+        if (out_is_bike) *out_is_bike = known.is_bike;
+        return known.anchor;
+    }
+    known = {owner, descriptor, name_va, nullptr, false};
     const uint8_t* base = mem::Base();
     size_t size = 0;
     for (; size < 63; ++size) {
@@ -73,7 +90,10 @@ const mc3::headlights::Anchor* CarHeadlightAnchor(uint32_t matrix) {
     }
     if (size < 4 || size == 63 || base[name_va] != 'v' || base[name_va + 1] != 'p' || base[name_va + 2] != '_')
         return nullptr;
-    return known.anchor = mc3::headlights::Find(std::string_view(reinterpret_cast<const char*>(base + name_va), size));
+    const std::string_view model(reinterpret_cast<const char*>(base + name_va), size);
+    known.is_bike = IsBikeModelName(model);
+    if (out_is_bike) *out_is_bike = known.is_bike;
+    return known.anchor = mc3::headlights::Find(model);
 }
 
 const float* CarMatrix(uint32_t matrix) {
@@ -145,11 +165,13 @@ void Mc3RenderCar(uint32_t type, const float* view) {
         const uint32_t c = uint32_t(reinterpret_cast<const uint8_t*>(m) - base);
         const size_t at = 4 + n * gpu::State::kHostCarStride;
         for (int i = 0; i < 12; i++) host[at + size_t(i)] = m[i];
-        const auto* anchor = CarHeadlightAnchor(c);
+        bool is_bike = false;
+        const auto* anchor = CarHeadlightAnchor(c, &is_bike);
         host[at + 12] = anchor ? anchor->x : 0.0f;
         host[at + 13] = anchor ? anchor->y : 0.0f;
         host[at + 14] = anchor ? anchor->z : 0.0f;
-        host[at + 15] = anchor ? 1.0f : 0.0f;
+        // Encode anchor validity (>= 0.5) and bike flag (> 1.5 or < -0.5) without changing host stride.
+        host[at + 15] = anchor ? (is_bike ? 2.0f : 1.0f) : (is_bike ? -1.0f : 0.0f);
         n++;
     }
     host[0] = float(n);

@@ -1158,6 +1158,22 @@ uint32_t g_im_prim = 0, g_im_mask = 0;  // open primitive, slots it wrote
 float g_im_attr[64];                    // 16 slots of x y z w
 std::vector<float> g_im_vertices;       // every slot per vertex
 std::vector<uint32_t> g_im_inline;      // packed vertices submitted with NV097_INLINE_ARRAY
+uint32_t g_im_da_start = 0, g_im_da_count = 0;  // NV097_DRAW_ARRAYS (0x1810) run
+std::vector<uint16_t> g_im_idx16;       // NV097_ARRAY_ELEMENT16/32 (0x1800/0x1808) indices
+
+void FlushImDrawArrays(uint32_t prim) {
+    if (!g_im_da_count || !prim || !g_backend) {
+        g_im_da_count = 0;
+        return;
+    }
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true, std::memory_order_relaxed)) {
+        LOGR("d3d: push-buffer NV097_DRAW_ARRAYS prim=%u start=%u count=%u", prim, g_im_da_start, g_im_da_count);
+    }
+    SyncDeferred();
+    g_backend->Draw(g_state, prim, g_im_da_start, g_im_da_count, nullptr);
+    g_im_da_count = 0;
+}
 
 // visibility tests: depth passing pixels are counted while enabled, a report gets the count since the clear,
 // at a physical address in the first 16 MB
@@ -1179,6 +1195,28 @@ void EndPrimitive() {
     static std::vector<float> packed;
     uint32_t prim = g_im_prim, count = uint32_t(g_im_vertices.size() / 64), handle = g_state.vs_handle;
     g_im_prim = 0;
+    if (prim && g_im_da_count > 0) {
+        FlushImDrawArrays(prim);
+        g_im_idx16.clear();
+        g_im_inline.clear();
+        g_im_vertices.clear();
+        return;
+    }
+    if (prim && !g_im_idx16.empty()) {
+        if (g_backend) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true, std::memory_order_relaxed)) {
+                LOGR("d3d: push-buffer NV097_ARRAY_ELEMENT prim=%u count=%zu", prim, g_im_idx16.size());
+            }
+            SyncDeferred();
+            g_backend->Draw(g_state, prim, 0, uint32_t(g_im_idx16.size()),
+                            reinterpret_cast<const uint8_t*>(g_im_idx16.data()));
+        }
+        g_im_idx16.clear();
+        g_im_inline.clear();
+        g_im_vertices.clear();
+        return;
+    }
     if (prim && !g_im_inline.empty()) {
         uint32_t stride = VertexBytes(), bytes = uint32_t(g_im_inline.size()) * 4;
         if (stride && bytes % stride == 0)
@@ -1266,9 +1304,37 @@ void Walk(uint32_t end) {
                     g_im_mask = 0;
                     g_im_vertices.clear();
                     g_im_inline.clear();
+                    g_im_da_start = 0;
+                    g_im_da_count = 0;
+                    g_im_idx16.clear();
                 } else {
                     EndPrimitive();
                 }
+                continue;
+            } else if (m == 0x1810) {  // NV097_DRAW_ARRAYS: start[23:0], (count-1)[31:24]
+                if (g_im_prim) {
+                    const uint32_t s0 = v & 0xFFFFFFu;
+                    const uint32_t c0 = ((v >> 24) & 0xFFu) + 1u;
+                    if (g_im_da_count == 0) {
+                        g_im_da_start = s0;
+                        g_im_da_count = c0;
+                    } else if (s0 == g_im_da_start + g_im_da_count) {
+                        g_im_da_count += c0;
+                    } else {
+                        FlushImDrawArrays(g_im_prim);
+                        g_im_da_start = s0;
+                        g_im_da_count = c0;
+                    }
+                }
+                continue;
+            } else if (m == 0x1800) {  // NV097_ARRAY_ELEMENT16: two 16-bit indices
+                if (g_im_prim) {
+                    g_im_idx16.push_back(uint16_t(v & 0xFFFFu));
+                    g_im_idx16.push_back(uint16_t((v >> 16) & 0xFFFFu));
+                }
+                continue;
+            } else if (m == 0x1808) {  // NV097_ARRAY_ELEMENT32: one index
+                if (g_im_prim) g_im_idx16.push_back(uint16_t(v & 0xFFFFu));
                 continue;
             } else if (m == 0x1818) {  // packed vertices in the currently bound FVF/declaration
                 if (g_im_prim) g_im_inline.push_back(v);
@@ -1365,9 +1431,24 @@ HLE_STDCALL(D3DDevice_BeginPush, 1) {
 
 HLE_STDCALL(D3DDevice_EndPush, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
-    constexpr uint32_t kBeginEnd = 0x17FC, kInlineArray = 0x1818;
+    constexpr uint32_t kBeginEnd = 0x17FC, kArrayElem16 = 0x1800, kArrayElem32 = 0x1808,
+                       kDrawArrays = 0x1810, kInlineArray = 0x1818;
     static std::vector<uint32_t> vertices;
-    uint32_t prim = 0;
+    static std::vector<uint16_t> idx16;
+    uint32_t prim = 0, da_start = 0, da_count = 0;
+    auto flush_da = [&]() {
+        if (!da_count || !prim || !g_backend) {
+            da_count = 0;
+            return;
+        }
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed)) {
+            LOGR("d3d: EndPush NV097_DRAW_ARRAYS prim=%u start=%u count=%u", prim, da_start, da_count);
+        }
+        SyncDeferred();
+        g_backend->Draw(g_state, prim, da_start, da_count, nullptr);
+        da_count = 0;
+    };
     for (uint32_t p = g_push_begin, end = a[0]; g_push_begin && p + 4 <= end;) {
         // count in bits 18 to 28, bit 30 keeps the method for every value
         uint32_t head = R32(p), method = head & 0x1FFC, n = (head >> 18) & 0x7FF;
@@ -1381,15 +1462,51 @@ HLE_STDCALL(D3DDevice_EndPush, 1) {
             ApplyVisibilityMethod(m, v);
             if (m == kInlineArray) {
                 if (prim) vertices.push_back(v);
+            } else if (m == kDrawArrays) {
+                if (prim) {
+                    const uint32_t s0 = v & 0xFFFFFFu;
+                    const uint32_t c0 = ((v >> 24) & 0xFFu) + 1u;
+                    if (da_count == 0) {
+                        da_start = s0;
+                        da_count = c0;
+                    } else if (s0 == da_start + da_count) {
+                        da_count += c0;
+                    } else {
+                        flush_da();
+                        da_start = s0;
+                        da_count = c0;
+                    }
+                }
+            } else if (m == kArrayElem16) {
+                if (prim) {
+                    idx16.push_back(uint16_t(v & 0xFFFFu));
+                    idx16.push_back(uint16_t((v >> 16) & 0xFFFFu));
+                }
+            } else if (m == kArrayElem32) {
+                if (prim) idx16.push_back(uint16_t(v & 0xFFFFu));
             } else if (m != kBeginEnd) {
                 if (m >> 2 < g_state.simple.size()) g_state.simple[m >> 2] = v, g_state.MarkSimple(m >> 2);
             } else if (v) {
                 prim = v;
                 vertices.clear();
+                idx16.clear();
+                da_start = 0;
+                da_count = 0;
             } else if (prim) {
-                uint32_t stride = VertexBytes(), bytes = uint32_t(vertices.size()) * 4;
-                if (stride && bytes % stride == 0) DrawUp(prim, bytes / stride, vertices.data(), stride);
-                else LOG_FIRST(8, "d3d: EndPush primitive %u dropped, %u bytes of vertices of %u", prim, bytes, stride);
+                if (da_count > 0) {
+                    flush_da();
+                } else if (!idx16.empty()) {
+                    if (g_backend) {
+                        SyncDeferred();
+                        g_backend->Draw(g_state, prim, 0, uint32_t(idx16.size()),
+                                        reinterpret_cast<const uint8_t*>(idx16.data()));
+                    }
+                    idx16.clear();
+                } else if (!vertices.empty()) {
+                    uint32_t stride = VertexBytes(), bytes = uint32_t(vertices.size()) * 4;
+                    if (stride && bytes % stride == 0) DrawUp(prim, bytes / stride, vertices.data(), stride);
+                    else LOG_FIRST(8, "d3d: EndPush primitive %u dropped, %u bytes of vertices of %u", prim, bytes, stride);
+                }
                 prim = 0;
             }
         }

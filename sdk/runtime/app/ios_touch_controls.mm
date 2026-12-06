@@ -138,17 +138,36 @@ CGFloat BaseFontSizeForStyle(ButtonStyle style) {
 
 UIColor* BorderColorForStyle(ButtonStyle style) {
     switch (style) {
-    case ButtonStyle::Gas:     return [UIColor colorWithRed:0.25 green:0.95 blue:0.60 alpha:0.85];
-    case ButtonStyle::Brake:   return [UIColor colorWithRed:1.0 green:0.34 blue:0.38 alpha:0.85];
-    case ButtonStyle::Nitro:   return [UIColor colorWithRed:0.22 green:0.78 blue:1.0 alpha:0.90];
-    case ButtonStyle::Drift:   return [UIColor colorWithRed:1.0 green:0.72 blue:0.20 alpha:0.88];
-    case ButtonStyle::Special: return [UIColor colorWithRed:0.74 green:0.46 blue:1.0 alpha:0.85];
-    case ButtonStyle::Confirm: return [UIColor colorWithRed:0.30 green:0.95 blue:0.62 alpha:0.88];
-    case ButtonStyle::Cancel:  return [UIColor colorWithRed:1.0 green:0.38 blue:0.42 alpha:0.85];
     case ButtonStyle::TopPill: return [UIColor colorWithWhite:1.0 alpha:0.35];
+    case ButtonStyle::Gas:
+    case ButtonStyle::Brake:
+    case ButtonStyle::Nitro:
+    case ButtonStyle::Drift:
+    case ButtonStyle::Special:
+    case ButtonStyle::Confirm:
+    case ButtonStyle::Cancel:
     case ButtonStyle::Neutral:
     default:                   return [UIColor colorWithWhite:1.0 alpha:0.45];
     }
+}
+
+constexpr NSUInteger kNeonPresetCount = 11;
+
+NSString* NeonPresetTitle(NSUInteger preset) {
+    static NSString* const kNames[kNeonPresetCount] = {
+        @"NEON:OFF",
+        @"NEON:CYAN",
+        @"NEON:GREEN",
+        @"NEON:BLUE",
+        @"NEON:RED",
+        @"NEON:PURPLE",
+        @"NEON:PINK",
+        @"NEON:YELLOW",
+        @"NEON:ORANGE",
+        @"NEON:WHITE",
+        @"NEON:RGB",
+    };
+    return kNames[preset % kNeonPresetCount];
 }
 
 BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallbackTitle,
@@ -168,7 +187,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     }
 
     // Fallback glass style if running outside app bundle (e.g. unit compile check)
-    UIColor* bg = [UIColor colorWithRed:0.06 green:0.08 blue:0.11 alpha:0.50];
+    UIColor* bg = [UIColor colorWithWhite:0.12 alpha:0.42];
     button.backgroundColor = bg;
     [button setTitle:fallbackTitle forState:UIControlStateNormal];
     [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
@@ -245,7 +264,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     if (_hasImages) {
         _ringImageView.image = ringImg;
     } else {
-        self.backgroundColor = [UIColor colorWithRed:0.05 green:0.07 blue:0.10 alpha:0.32];
+        self.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.32];
         self.layer.borderWidth = 1.5;
         self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
     }
@@ -257,7 +276,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     if (_hasImages) {
         _knobImageView.image = knobImg;
     } else {
-        _knobImageView.backgroundColor = [UIColor colorWithRed:0.85 green:0.90 blue:0.95 alpha:0.75];
+        _knobImageView.backgroundColor = [UIColor colorWithWhite:0.92 alpha:0.75];
         _knobImageView.layer.borderWidth = 1.5;
         _knobImageView.layer.borderColor = UIColor.whiteColor.CGColor;
     }
@@ -267,7 +286,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     _badgeLabel.text = @"R";
     _badgeLabel.textAlignment = NSTextAlignmentCenter;
     _badgeLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightHeavy];
-    _badgeLabel.textColor = [UIColor colorWithRed:0.10 green:0.14 blue:0.20 alpha:0.85];
+    _badgeLabel.textColor = [UIColor colorWithWhite:0.14 alpha:0.85];
     _badgeLabel.userInteractionEnabled = NO;
     _badgeLabel.hidden = YES;
     [_knobImageView addSubview:_badgeLabel];
@@ -445,6 +464,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     BOOL _showFps;
     BOOL _showMinimap;
     BOOL _minimapCustom;
+    NSUInteger _neonPreset;
 
     // Floating in-game HUD & Minimap editor UI (English)
     MC3HudEditOverlayView* _editOverlay;
@@ -455,6 +475,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     UIButton* _editorMapBtn;
     UIButton* _editorFpsBtn;
     UIButton* _editorAllBtn;
+    UIButton* _editorNeonBtn;
     UISlider* _sizeSlider;
     UILabel* _sizeValueLabel;
     UISlider* _opacitySlider;
@@ -625,6 +646,12 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
                                            action:@selector(editorSelectAll:)];
     [_editorPanel addSubview:_editorAllBtn];
 
+    _editorNeonBtn = [self makeEditorPillWithTitle:NeonPresetTitle(_neonPreset)
+                                                bg:neutralBg
+                                            border:neutralBorder
+                                            action:@selector(editorCycleNeon:)];
+    [_editorPanel addSubview:_editorNeonBtn];
+
     _sizeValueLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     _sizeValueLabel.text = @"ALL SIZE 100%";
     _sizeValueLabel.textColor = [UIColor colorWithWhite:0.94 alpha:1.0];
@@ -695,10 +722,12 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     const CGFloat row2Y = 48.0;
     const CGFloat row2H = 34.0;
     const CGFloat allW = 36.0;
-    const CGFloat halfW = (innerW - allW - gap * 2.0) * 0.5;
+    const CGFloat neonW = 78.0;
+    const CGFloat halfW = (innerW - allW - neonW - gap * 3.0) * 0.5;
 
     _editorAllBtn.frame = CGRectMake(pad, row2Y + 3.0, allW, 28.0);
-    const CGFloat s1X = pad + allW + gap;
+    _editorNeonBtn.frame = CGRectMake(pad + allW + gap, row2Y + 3.0, neonW, 28.0);
+    const CGFloat s1X = pad + allW + gap + neonW + gap;
     _sizeValueLabel.frame = CGRectMake(s1X, row2Y - 4.0, halfW, 14.0);
     _sizeSlider.frame = CGRectMake(s1X, row2Y + 10.0, halfW, row2H - 10.0);
 
@@ -726,6 +755,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     _showFps = YES;
     _showMinimap = YES;
     _minimapCustom = NO;
+    _neonPreset = 1;
     _editMode = NO;
 
     _drivingContainer = [[UIView alloc] initWithFrame:self.bounds];
@@ -835,17 +865,17 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
                         x:kHudGearX y:kTopBarY baseW:40 baseH:40 baseRadius:10.0
                     style:ButtonStyle::TopPill hasIcon:gearIcon isDriving:NO isMenu:NO isGlobal:YES isButton:YES isFps:NO isMinimap:NO];
 
-    // Live FPS counter pill (iOS Liquid Glass capsule, toggleable & draggable)
+    // Live FPS counter pill (pure white iOS Liquid Glass capsule, toggleable & draggable)
     _fpsLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 62, 24)];
     _fpsLabel.text = @"-- FPS";
     _fpsLabel.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightBold];
-    _fpsLabel.textColor = [UIColor colorWithRed:0.62 green:0.92 blue:0.78 alpha:1.0];
+    _fpsLabel.textColor = [UIColor colorWithWhite:0.96 alpha:0.95];
     _fpsLabel.textAlignment = NSTextAlignmentCenter;
-    _fpsLabel.backgroundColor = [UIColor colorWithRed:0.14 green:0.18 blue:0.24 alpha:0.34];
+    _fpsLabel.backgroundColor = [UIColor colorWithWhite:0.14 alpha:0.34];
     _fpsLabel.layer.cornerRadius = 12.0;
     _fpsLabel.layer.masksToBounds = YES;
     _fpsLabel.layer.borderWidth = 1.0;
-    _fpsLabel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.34].CGColor;
+    _fpsLabel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.38].CGColor;
     _fpsLabel.userInteractionEnabled = NO;
     _fpsLabel.autoresizingMask = UIViewAutoresizingNone;
     [self addSubview:_fpsLabel];
@@ -864,6 +894,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     _physicalControllerConnected = input::HasPhysicalController() ? YES : NO;
 
     [self loadHudPreferences];
+    gpu::SetUnderglowNeon(static_cast<uint32_t>(_neonPreset));
     [self applySteerStyleVisibility];
     [self applyActiveModeAnimated:NO];
     [self updateFpsVisibility];
@@ -924,6 +955,11 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     if ([mmY isKindOfClass:[NSNumber class]] && std::isfinite(mmY.doubleValue)) {
         _minimapItem.y = std::clamp<CGFloat>(mmY.doubleValue, 0.12, 0.88);
     }
+    NSNumber* neon = saved[@"neonPreset"];
+    if ([neon isKindOfClass:[NSNumber class]]) {
+        _neonPreset = static_cast<NSUInteger>(
+            std::clamp<NSInteger>(neon.integerValue, 0, static_cast<NSInteger>(kNeonPresetCount - 1)));
+    }
 
     NSDictionary* itemsMap = saved[@"items"];
     if ([itemsMap isKindOfClass:[NSDictionary class]]) {
@@ -965,6 +1001,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
         @"minimapCustom": @(_minimapCustom),
         @"minimapX": @(_minimapItem.x),
         @"minimapY": @(_minimapItem.y),
+        @"neonPreset": @(_neonPreset),
         @"items": itemsMap,
     };
     [[NSUserDefaults standardUserDefaults] setObject:cfg forKey:kHudPrefsKey];
@@ -1099,6 +1136,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     [_editorSteerBtn setTitle:(_useArrowSteering ? @"ARROWS" : @"STICK") forState:UIControlStateNormal];
     [_editorMapBtn setTitle:(_showMinimap ? @"MAP:ON" : @"MAP:OFF") forState:UIControlStateNormal];
     [_editorFpsBtn setTitle:(_showFps ? @"FPS:ON" : @"FPS:OFF") forState:UIControlStateNormal];
+    [_editorNeonBtn setTitle:NeonPresetTitle(_neonPreset) forState:UIControlStateNormal];
 
     if (_selectedItem && _selectedItem.isMinimap) {
         _editorTargetLabel.text = @"MINIMAP";
@@ -1210,6 +1248,14 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     [self refreshSelectionHighlight];
 }
 
+- (void)editorCycleNeon:(UIButton*)sender {
+    (void)sender;
+    _neonPreset = (_neonPreset + 1) % kNeonPresetCount;
+    gpu::SetUnderglowNeon(static_cast<uint32_t>(_neonPreset));
+    [self saveHudPreferences];
+    [self syncEditorControls];
+}
+
 - (void)editorResetLayout:(UIButton*)sender {
     (void)sender;
     _globalScale = 1.0;
@@ -1217,6 +1263,8 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
     _showFps = YES;
     _showMinimap = YES;
     _minimapCustom = NO;
+    _neonPreset = 1;
+    gpu::SetUnderglowNeon(static_cast<uint32_t>(_neonPreset));
     for (MC3HudItem* item in _items) {
         item.x = item.defaultX;
         item.y = item.defaultY;
@@ -1319,13 +1367,7 @@ BOOL ApplyButtonVisuals(UIButton* button, const char* iconName, NSString* fallba
         _fpsLastTime = now;
         _fpsLastFrames = frames;
         _fpsLabel.text = [NSString stringWithFormat:@"%.0f FPS", fps];
-        if (fps >= 50.0) {
-            _fpsLabel.textColor = [UIColor colorWithRed:0.62 green:0.92 blue:0.78 alpha:1.0];
-        } else if (fps >= 30.0) {
-            _fpsLabel.textColor = [UIColor colorWithRed:0.95 green:0.82 blue:0.46 alpha:1.0];
-        } else {
-            _fpsLabel.textColor = [UIColor colorWithRed:0.95 green:0.54 blue:0.56 alpha:1.0];
-        }
+        _fpsLabel.textColor = [UIColor colorWithWhite:0.96 alpha:0.95];
     }
 
     if (_editMode) return;

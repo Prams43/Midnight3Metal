@@ -38,6 +38,7 @@ std::atomic<float> g_res_scale{1.0f};
 std::atomic<bool> g_aniso_enabled{true};
 std::atomic<bool> g_motion_blur_enabled{false};
 std::atomic<uint32_t> g_target_fps{60};
+std::atomic<uint32_t> g_underglow_neon{1};  // 0=Off, 1=Cyan (default), 2..10 colors/rainbow
 
 std::mutex g_minimap_lock;
 MinimapConfig g_minimap_cfg{};
@@ -204,7 +205,75 @@ fragment float4 headlight_beam_fs(BlitOut in [[stage_in]],
     }
     return float4(total, 0.0f);
 }
+
+struct UnderglowUniforms {
+    float4 m0, m1, m2, m3;  // inverse(view * proj) rows
+    float4 r0, r1, r2, r3;  // car axes (right, up, back) and world origin + intensity in r3.w
+    float4 vp;              // viewport x, y, w, h in physical target pixels
+    float4 z;               // min_z, max_z, half_w, half_l
+    float4 col;             // rgb = neon color, a = spill_scale
+};
+
+fragment float4 underglow_neon_fs(BlitOut in [[stage_in]],
+                                  depth2d<float> depthTex [[texture(0)]],
+                                  constant UnderglowUniforms& u [[buffer(0)]]) {
+    if (in.position.x < u.vp.x || in.position.x > u.vp.x + u.vp.z ||
+        in.position.y < u.vp.y || in.position.y > u.vp.y + u.vp.w) return float4(0.0f);
+    const uint2 px = uint2(in.position.xy);
+    const float d = depthTex.read(px, 0);
+    if (d >= u.z.y - 1e-5f) return float4(0.0f);
+    const float2 ndc = float2((in.position.x - u.vp.x) / max(u.vp.z, 1.0f) * 2.0f - 1.0f,
+                              1.0f - (in.position.y - u.vp.y) / max(u.vp.w, 1.0f) * 2.0f);
+    const float zn = (d - u.z.x) / max(u.z.y - u.z.x, 1e-6f);
+    const float4 w = ndc.x * u.m0 + ndc.y * u.m1 + zn * u.m2 + u.m3;
+    const float3 wp = w.xyz / w.w;
+    float3 nrm = cross(dfdy(wp), dfdx(wp));
+    const float nlen = length(nrm);
+    nrm = (nlen > 1e-9f) ? (nrm / nlen) : float3(0.0f, 1.0f, 0.0f);
+
+    const float3 p = wp - u.r3.xyz;
+    const float3 l = float3(dot(p, u.r0.xyz), dot(p, u.r1.xyz), dot(p, u.r2.xyz));
+
+    // MC3 vehCar origin sits on the contact plane (ground = 0.0m, chassis bottom ~0.18-0.24m).
+    const float h_above = 1.0f - smoothstep(0.11f, 0.28f, l.y);
+    const float h_below = clamp(1.0f + l.y / 1.35f, 0.0f, 1.0f);
+    const float h_mask = h_above * h_below;
+    if (h_mask <= 0.001f) return float4(0.0f);
+
+    // Rounded chassis footprint SDF: wraps cleanly around side skirts, front lip, and rear diffuser/exhaust.
+    const float2 q = abs(l.xz) - float2(u.z.z, u.z.w);
+    const float dist_out = length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f);
+    const float max_spill = max(0.85f, u.col.a);
+
+    const float core = 1.0f - smoothstep(-0.14f, 0.26f, dist_out);
+    const float spill = exp(-max(dist_out + 0.04f, 0.0f) * 2.15f) *
+                        (1.0f - smoothstep(max_spill * 0.52f, max_spill, dist_out));
+
+    // Illuminate road/garage floor strongly, with a subtle graze on the lowest diffuser/exhaust underside.
+    const float up_face = smoothstep(0.15f, 0.72f, abs(dot(nrm, u.r1.xyz)));
+    const float body_graze = (1.0f - smoothstep(0.05f, 0.23f, l.y)) * 0.42f;
+    const float surf = max(up_face, body_graze);
+
+    const float g_core = core * h_mask * surf;
+    const float g_spill = spill * h_mask * up_face;
+
+    const float3 base_col = u.col.rgb;
+    const float3 hot_col = mix(base_col, float3(1.0f), 0.36f);
+    const float3 rgb = (hot_col * (g_core * 0.76f) + base_col * (g_spill * 0.88f)) * u.r3.w;
+    return float4(rgb, 0.0f);
+}
 )";
+
+struct HostUnderglowUniforms {
+    float m[16];
+    float r0[4];
+    float r1[4];
+    float r2[4];
+    float r3[4];
+    float vp[4];
+    float z[4];
+    float col[4];
+};
 
 struct HostBeamData {
     float lp[4];
@@ -433,6 +502,7 @@ public:
         id<MTLFunction> blitFsRgba = [blitLib newFunctionWithName:@"blit_fs_rgba"];
         id<MTLFunction> speedBlurFs = [blitLib newFunctionWithName:@"speed_blur_fs"];
         id<MTLFunction> headlightBeamFs = [blitLib newFunctionWithName:@"headlight_beam_fs"];
+        id<MTLFunction> underglowNeonFs = [blitLib newFunctionWithName:@"underglow_neon_fs"];
         id<MTLFunction> depthCopyFs = [blitLib newFunctionWithName:@"depth_copy_fs"];
         clear_vs_ = [blitLib newFunctionWithName:@"clear_vs"];
         clear_fs_ = [blitLib newFunctionWithName:@"clear_fs"];
@@ -472,6 +542,24 @@ public:
                 headlight_beam_pso_ = [device_ newRenderPipelineStateWithDescriptor:hd error:&err];
                 if (!headlight_beam_pso_ && err) {
                     LOGE("metal: headlight_beam_pso failed: %s", [[err localizedDescription] UTF8String]);
+                }
+            }
+            if (underglowNeonFs) {
+                MTLRenderPipelineDescriptor* nd = [[MTLRenderPipelineDescriptor alloc] init];
+                nd.vertexFunction = blitVs;
+                nd.fragmentFunction = underglowNeonFs;
+                nd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                nd.colorAttachments[0].blendingEnabled = YES;
+                nd.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+                nd.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+                // Additive neon glow so vivid underglow lights both dark night streets and garage concrete.
+                nd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+                nd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOne;
+                nd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+                nd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+                underglow_neon_pso_ = [device_ newRenderPipelineStateWithDescriptor:nd error:&err];
+                if (!underglow_neon_pso_ && err) {
+                    LOGE("metal: underglow_neon_pso failed: %s", [[err localizedDescription] UTF8String]);
                 }
             }
             if (speedBlurFs) {
@@ -2675,7 +2763,73 @@ private:
             bd.ext[0] = cos_inner; bd.ext[1] = 0.0f; bd.ext[2] = 0.0f; bd.ext[3] = 0.0f;
         }
 
-        // End current pass so dt.tex is cleanly flushed before shader read, then blend beams onto ct.tex.
+        // Prepare real-time 3D depth-projected underglow neon uniforms for the player's vehicle (chosen[0]).
+        const uint32_t neon_preset = g_underglow_neon.load(std::memory_order_relaxed);
+        HostUnderglowUniforms nu{};
+        bool draw_neon = false;
+        if (neon_preset > 0u && underglow_neon_pso_ && !chosen.empty()) {
+            const float* pm = chosen[0];
+            const float dx = pm[9] - eye[0], dy = pm[10] - eye[1], dz = pm[11] - eye[2];
+            const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const float dist_fade = std::clamp(1.0f - (dist - 28.0f) / 24.0f, 0.0f, 1.0f);
+            if (dist_fade > 0.01f) {
+                std::memcpy(nu.m, inv_vp, sizeof(inv_vp));
+                float r0[3] = {pm[0], pm[1], pm[2]};
+                float r1[3] = {pm[3], pm[4], pm[5]};
+                float r2[3] = {pm[6], pm[7], pm[8]};
+                norm3(r0);
+                norm3(r1);
+                norm3(r2);
+                nu.r0[0] = r0[0]; nu.r0[1] = r0[1]; nu.r0[2] = r0[2]; nu.r0[3] = 0.0f;
+                nu.r1[0] = r1[0]; nu.r1[1] = r1[1]; nu.r1[2] = r1[2]; nu.r1[3] = 0.0f;
+                nu.r2[0] = r2[0]; nu.r2[1] = r2[1]; nu.r2[2] = r2[2]; nu.r2[3] = 0.0f;
+                nu.r3[0] = pm[9]; nu.r3[1] = pm[10]; nu.r3[2] = pm[11]; nu.r3[3] = dist_fade;
+                nu.vp[0] = vx; nu.vp[1] = vy; nu.vp[2] = vw; nu.vp[3] = vh;
+                const bool is_bike = (pm[15] > 1.5f || pm[15] < -0.5f);
+                nu.z[0] = scene_viewport_.min_z;
+                nu.z[1] = scene_viewport_.max_z;
+                nu.z[2] = is_bike ? 0.32f : 0.78f;
+                nu.z[3] = is_bike ? 0.92f : 1.75f;
+                nu.col[3] = is_bike ? 0.95f : 1.25f;
+
+                static constexpr float kNeonPalette[10][3] = {
+                    {0.00f, 0.00f, 0.00f},  // 0: Off
+                    {0.05f, 1.00f, 0.78f},  // 1: Cyan (Tokyo StreetGlow mint-cyan)
+                    {0.10f, 1.00f, 0.22f},  // 2: Green
+                    {0.12f, 0.48f, 1.00f},  // 3: Blue
+                    {1.00f, 0.08f, 0.14f},  // 4: Red
+                    {0.68f, 0.14f, 1.00f},  // 5: Purple
+                    {1.00f, 0.12f, 0.68f},  // 6: Pink
+                    {1.00f, 0.90f, 0.08f},  // 7: Yellow
+                    {1.00f, 0.42f, 0.04f},  // 8: Orange
+                    {0.88f, 0.95f, 1.00f},  // 9: White
+                };
+                if (neon_preset == 10u) {
+                    const double h = std::fmod(CACurrentMediaTime() * 0.28, 1.0) * 6.0;
+                    const int hi = int(h) % 6;
+                    const float f = float(h - std::floor(h));
+                    const float qv = 1.0f - f;
+                    float rr = 1.0f, gg = 0.0f, bb = 0.0f;
+                    switch (hi) {
+                    case 0: rr = 1.0f; gg = f;    bb = 0.08f; break;
+                    case 1: rr = qv;   gg = 1.0f; bb = 0.08f; break;
+                    case 2: rr = 0.08f; gg = 1.0f; bb = f;    break;
+                    case 3: rr = 0.08f; gg = qv;   bb = 1.0f; break;
+                    case 4: rr = f;    gg = 0.08f; bb = 1.0f; break;
+                    default: rr = 1.0f; gg = 0.08f; bb = qv;  break;
+                    }
+                    nu.col[0] = rr; nu.col[1] = gg; nu.col[2] = bb;
+                } else {
+                    const uint32_t idx = std::min<uint32_t>(neon_preset, 9u);
+                    nu.col[0] = kNeonPalette[idx][0];
+                    nu.col[1] = kNeonPalette[idx][1];
+                    nu.col[2] = kNeonPalette[idx][2];
+                }
+                draw_neon = true;
+            }
+        }
+
+        // End current pass so dt.tex is cleanly flushed before shader read, then blend beams & neon onto ct.tex.
         EndEncoder();
         if (!EnsureCommandBuffer()) return;
         @autoreleasepool {
@@ -2685,10 +2839,17 @@ private:
             pass.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> enc = [cmd_buf_ renderCommandEncoderWithDescriptor:pass];
             if (enc) {
+                [enc setCullMode:MTLCullModeNone];
+                [enc setDepthClipMode:MTLDepthClipModeClamp];
                 [enc setRenderPipelineState:headlight_beam_pso_];
                 [enc setFragmentTexture:dt.tex atIndex:0];
                 [enc setFragmentBytes:&u length:sizeof(u) atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                if (draw_neon) {
+                    [enc setRenderPipelineState:underglow_neon_pso_];
+                    [enc setFragmentBytes:&nu length:sizeof(nu) atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
                 [enc endEncoding];
             }
         }
@@ -3236,6 +3397,7 @@ private:
     id<MTLRenderPipelineState> blit_copy_pso_ = nil;
     id<MTLRenderPipelineState> speed_blur_pso_ = nil;
     id<MTLRenderPipelineState> headlight_beam_pso_ = nil;
+    id<MTLRenderPipelineState> underglow_neon_pso_ = nil;
     id<MTLRenderPipelineState> depth_copy_pso_ = nil;
     id<MTLFunction> clear_vs_ = nil;
     id<MTLFunction> clear_fs_ = nil;
@@ -3378,6 +3540,14 @@ void SetTargetFps(uint32_t fps) {
 
 uint32_t GetTargetFps() {
     return g_target_fps.load(std::memory_order_relaxed);
+}
+
+void SetUnderglowNeon(uint32_t preset) {
+    g_underglow_neon.store((preset <= 10u) ? preset : 0u, std::memory_order_relaxed);
+}
+
+uint32_t GetUnderglowNeon() {
+    return g_underglow_neon.load(std::memory_order_relaxed);
 }
 
 void SetMinimapConfig(const MinimapConfig& cfg) {
