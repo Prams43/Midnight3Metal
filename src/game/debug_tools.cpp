@@ -8,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -19,6 +20,7 @@
 #include <shellapi.h>
 #endif
 
+#include "core/input.h"
 #include "core/log.h"
 #include "kernel/memory.h"
 
@@ -393,6 +395,177 @@ void FollowTraffic(Clock::time_point now) {
     }
     AimCameras(base, car + 0x10);
 }
+
+// Native CPU-camera 360-degree right-stick orbit while driving.
+// Redirects MC3's own player cameras (0x476DE8, 0x476BEC, 0x476AFC, 0x46CC00) at +0x6C to a
+// rotated shadow Matrix34 locked to the player vehicle's exact position. Because MC3's real
+// chase camera rotates before world culling, frustum/occluder culling and city LOD follow the
+// rear/side view with zero disappearing buildings.
+std::vector<uint32_t> g_orbit_cameras;
+uint32_t g_orbit_player = 0;
+uint32_t g_orbit_block = 0;
+float g_orbit_yaw = 0.0f;
+float g_orbit_pitch = 0.0f;
+bool g_orbit_engaged = false;
+Clock::time_point g_orbit_last_time{};
+Clock::time_point g_orbit_last_scan{};
+
+bool IsPlayerCameraVtable(uint32_t vt) {
+    return vt == 0x476DE8u || vt == 0x476BECu || vt == 0x476AFCu || vt == 0x46CC00u;
+}
+
+void RestoreOrbitCameras(uint8_t* base) {
+    if (base && g_orbit_engaged && g_orbit_player) {
+        for (uint32_t cam : g_orbit_cameras) {
+            if (!mem::IsCommitted(cam) || !mem::IsCommitted(cam + 0x70)) continue;
+            if (!IsPlayerCameraVtable(*reinterpret_cast<const uint32_t*>(base + cam))) continue;
+            *reinterpret_cast<uint32_t*>(base + cam + 0x6C) = g_orbit_player;
+        }
+    }
+    g_orbit_engaged = false;
+}
+
+void ResetOrbitState(uint8_t* base) {
+    RestoreOrbitCameras(base);
+    g_orbit_cameras.clear();
+    g_orbit_player = 0;
+    g_orbit_yaw = 0.0f;
+    g_orbit_pitch = 0.0f;
+}
+
+void FindOrbitCameras(uint8_t* base, uint32_t player, Clock::time_point now) {
+    g_orbit_cameras.clear();
+    g_orbit_player = player;
+    g_orbit_last_scan = now;
+    for (uint32_t page = 0x80000000u; page < mem::PhysicalEnd(); page += 0x1000) {
+        if (!mem::IsCommitted(page) || !mem::IsCommitted(page - 0x1000)) continue;
+        for (uint32_t va = page; va < page + 0x1000; va += 4) {
+            if (*reinterpret_cast<const uint32_t*>(base + va) != player) continue;
+            const uint32_t cam = va - 0x6C;
+            if (!mem::IsCommitted(cam) || !mem::IsCommitted(cam + 0x15C)) continue;
+            const uint32_t vt = *reinterpret_cast<const uint32_t*>(base + cam);
+            if (IsPlayerCameraVtable(vt)) g_orbit_cameras.push_back(cam);
+        }
+    }
+    LOGI("MC3 orbit: bound %zu player camera(s) (player=%08X)", g_orbit_cameras.size(), player);
+}
+
+void UpdateRightStickOrbit(Clock::time_point now) {
+    uint8_t* base = mem::Base();
+    if (!base) return;
+
+    // Throttle to ~1 update per rendered frame even when SetTransform(VIEW) runs multiple times.
+    if (g_orbit_last_time.time_since_epoch().count() != 0) {
+        const float since = std::chrono::duration<float>(now - g_orbit_last_time).count();
+        if (since < 0.004f) return;
+    }
+    const float dt = (g_orbit_last_time.time_since_epoch().count() != 0)
+        ? std::clamp(std::chrono::duration<float>(now - g_orbit_last_time).count(), 0.0f, 0.05f)
+        : (1.0f / 60.0f);
+    g_orbit_last_time = now;
+
+    const uint32_t state_object = mem::IsCommitted(0x557ED0u)
+        ? *reinterpret_cast<const uint32_t*>(base + 0x557ED0u) : 0u;
+    const bool driving = (state_object >= 0x80000000u && state_object < mem::PhysicalEnd() &&
+                          mem::IsCommitted(state_object + 4) &&
+                          *reinterpret_cast<const uint32_t*>(base + state_object + 4) == 2u) &&
+                         (input::GetUiMode() == input::UiMode::Driving);
+    if (!driving) {
+        if (g_orbit_engaged || !g_orbit_cameras.empty() || g_orbit_yaw != 0.0f || g_orbit_pitch != 0.0f) {
+            ResetOrbitState(base);
+        }
+        return;
+    }
+
+    float rx = 0.0f, ry = 0.0f;
+    input::GetRightStick(rx, ry);
+    constexpr float kDead = 0.08f;
+    constexpr float kPi = 3.14159265f;
+    const bool stick_active = (std::fabs(rx) > kDead || std::fabs(ry) > kDead);
+
+    if (stick_active) {
+        if (std::fabs(rx) > kDead) {
+            g_orbit_yaw += rx * 2.80f * dt;
+            while (g_orbit_yaw > kPi) g_orbit_yaw -= 2.0f * kPi;
+            while (g_orbit_yaw < -kPi) g_orbit_yaw += 2.0f * kPi;
+        }
+        if (std::fabs(ry) > kDead) {
+            g_orbit_pitch = std::clamp(g_orbit_pitch + ry * 1.15f * dt, -0.25f, 0.40f);
+        }
+    } else if (g_orbit_engaged || g_orbit_yaw != 0.0f || g_orbit_pitch != 0.0f) {
+        const float decay = std::exp(-7.5f * dt);
+        g_orbit_yaw *= decay;
+        g_orbit_pitch *= decay;
+        if (std::fabs(g_orbit_yaw) < 0.004f) g_orbit_yaw = 0.0f;
+        if (std::fabs(g_orbit_pitch) < 0.004f) g_orbit_pitch = 0.0f;
+    }
+
+    const bool want_orbit = (std::fabs(g_orbit_yaw) > 1e-4f || std::fabs(g_orbit_pitch) > 1e-4f);
+    if (!want_orbit) {
+        if (g_orbit_engaged) RestoreOrbitCameras(base);
+        return;
+    }
+
+    const uint32_t player = PlayerMatrixFromGame();
+    if (!player || !mem::IsCommitted(player - 0x10) || !mem::IsCommitted(player + 0x70)) {
+        ResetOrbitState(base);
+        return;
+    }
+    if (player != g_orbit_player) {
+        RestoreOrbitCameras(base);
+        g_orbit_cameras.clear();
+        g_orbit_player = 0;
+    }
+    if (g_orbit_cameras.empty()) {
+        const float since_scan = (g_orbit_last_scan.time_since_epoch().count() != 0)
+            ? std::chrono::duration<float>(now - g_orbit_last_scan).count() : 99.0f;
+        if (since_scan < 1.0f) return;
+        FindOrbitCameras(base, player, now);
+        if (g_orbit_cameras.empty()) return;
+    }
+
+    if (!g_orbit_block) {
+        g_orbit_block = mem::AllocSystem(0x80, 16);
+        if (!g_orbit_block) return;
+    }
+    const uint32_t orbit_mat = g_orbit_block + 0x10;
+    std::memcpy(base + g_orbit_block, base + player - 0x10, 0x80);
+
+    const float* src = reinterpret_cast<const float*>(base + player);
+    float* dst = reinterpret_cast<float*>(base + orbit_mat);
+
+    const float cy = std::cos(-g_orbit_yaw), sy = std::sin(-g_orbit_yaw);
+    auto rot_y = [&](const float v[3], float o[3]) {
+        o[0] = v[0] * cy + v[2] * sy;
+        o[1] = v[1];
+        o[2] = -v[0] * sy + v[2] * cy;
+    };
+    float a[3], b[3], c[3];
+    rot_y(src + 0, a);
+    rot_y(src + 3, b);
+    rot_y(src + 6, c);
+
+    const float cp = std::cos(g_orbit_pitch), sp = std::sin(g_orbit_pitch);
+    dst[0] = a[0]; dst[1] = a[1]; dst[2] = a[2];
+    for (int k = 0; k < 3; ++k) {
+        dst[3 + k] = b[k] * cp - c[k] * sp;
+        dst[6 + k] = c[k] * cp + b[k] * sp;
+    }
+    dst[9] = src[9]; dst[10] = src[10]; dst[11] = src[11];
+
+    bool any_valid = false;
+    for (uint32_t cam : g_orbit_cameras) {
+        if (!mem::IsCommitted(cam) || !mem::IsCommitted(cam + 0x70)) continue;
+        if (!IsPlayerCameraVtable(*reinterpret_cast<const uint32_t*>(base + cam))) continue;
+        *reinterpret_cast<uint32_t*>(base + cam + 0x6C) = orbit_mat;
+        any_valid = true;
+    }
+    g_orbit_engaged = any_valid;
+    if (!any_valid) {
+        g_orbit_cameras.clear();
+        g_orbit_player = 0;
+    }
+}
 }  // namespace
 
 uint32_t Mc3DebugFindVehicleMatrix(uint32_t root, uint32_t* first_offset,
@@ -562,7 +735,10 @@ void Mc3DebugTransform(uint32_t type, float* matrix) {
         FromView(matrix);
         FollowCar(matrix, now);
     }
-    else FromView(matrix);
+    else {
+        FromView(matrix);
+        UpdateRightStickOrbit(now);
+    }
     // This view callback is reached in cruise even when MC3 never dispatches
     // the small aiBrainHookman::Update wrapper.  The bridge internally gates
     // itself to MC2 Career and throttles duplicate views from the same frame.

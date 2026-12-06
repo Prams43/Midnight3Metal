@@ -125,6 +125,13 @@ void Release(X86Context& ctx, uint32_t res) {
 }
 
 void Walk(uint32_t end);
+inline void FlushPushIfNeeded() {
+    uint32_t end = Dev(kDevPush);
+    if (g_walk && end > g_walk) {
+        std::lock_guard<std::recursive_mutex> lock(g_lock);
+        Walk(end);
+    }
+}
 
 // Hardware commands a caller still pushes go to a scratch buffer, rewound at every request once Walk has read it
 uint32_t ScratchPush(uint32_t bytes = 0) {
@@ -481,6 +488,7 @@ HLE_STDCALL(D3DDevice_SetGammaRamp, 2) {
 
 HLE_STDCALL(D3DDevice_SetRenderTarget, 2) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    FlushPushIfNeeded();
     uint32_t rt = a[0] ? a[0] : Dev(kDevRenderTarget), zs = a[1];
     AddRef(ctx, rt);
     uint32_t old_rt = Dev(kDevRenderTarget), old_zs = Dev(kDevDepth);
@@ -526,6 +534,42 @@ HLE_STDCALL(D3DDevice_GetDepthStencilSurface2, 0) {
 
 namespace {
 std::atomic<uint32_t> g_presents{0};
+#ifdef __APPLE__
+bool g_minimap_seen_this_frame = false;
+bool g_minimap_have_orig = false;
+uint32_t g_minimap_rw = 0, g_minimap_rh = 0;
+float g_minimap_ox = 0.0f, g_minimap_oy = 0.0f, g_minimap_ow = 0.0f, g_minimap_oh = 0.0f;
+
+void ComputeMinimapState(uint32_t rw, uint32_t rh, float ox, float oy, float ow, float oh,
+                         gpu::State::MinimapState& out, uint32_t* out_vx, uint32_t* out_vy,
+                         uint32_t* out_vw, uint32_t* out_vh) {
+    const gpu::MinimapConfig mm = gpu::GetMinimapConfig();
+    out = {};
+    out.orig_x = ox;
+    out.orig_y = oy;
+    out.orig_w = ow;
+    out.orig_h = oh;
+    if (!mm.visible) {
+        out.active = 1;
+        out.hidden = 1;
+        if (out_vw) *out_vw = 0;
+        if (out_vh) *out_vh = 0;
+    } else if (mm.custom && rw > 0 && rh > 0) {
+        const float cx = mm.norm_x * float(rw);
+        const float cy = mm.norm_y * float(rh);
+        const float max_x = std::max(0.0f, float(rw) - ow);
+        const float max_y = std::max(0.0f, float(rh) - oh);
+        const float nx = std::round(std::clamp(cx - ow * 0.5f, 0.0f, max_x));
+        const float ny = std::round(std::clamp(cy - oh * 0.5f, 0.0f, max_y));
+        out.active = 1;
+        out.hidden = 0;
+        out.dx = nx - ox;
+        out.dy = ny - oy;
+        if (out_vx) *out_vx = uint32_t(nx);
+        if (out_vy) *out_vy = uint32_t(ny);
+    }
+}
+#endif
 }  // namespace
 
 HLE_STDCALL(D3DDevice_Swap, 1) {
@@ -564,6 +608,18 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     W32(g_buffers[0] + 4, data);
     W32(g_buffers[0] + 8, lk);
     g_state.rt = SurfaceOf(Dev(kDevRenderTarget));
+#ifdef __APPLE__
+    // Persist minimap relocation state into the start of the next driving frame so any
+    // pre-viewport alpha clear (D3DCLEAR_TARGET_A) or circular alpha-mask draw shifts
+    // synchronously with the 3D minimap viewport instead of leaking at the moved corners.
+    if (g_minimap_seen_this_frame && g_minimap_have_orig) {
+        ComputeMinimapState(g_minimap_rw, g_minimap_rh, g_minimap_ox, g_minimap_oy,
+                            g_minimap_ow, g_minimap_oh, g_state.minimap, nullptr, nullptr, nullptr, nullptr);
+    } else {
+        g_state.minimap = {};
+    }
+    g_minimap_seen_this_frame = false;
+#endif
     uint32_t n = Dev(kDevSwapCount) + 1;
     SetDev(kDevSwapCount, n);
     return n;
@@ -571,6 +627,7 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
 
 HLE_STDCALL(D3DDevice_Clear, 6) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    FlushPushIfNeeded();
     const uint8_t* rects = a[0] && a[1] ? static_cast<const uint8_t*>(HostPtr(a[1])) : nullptr;
     if (g_backend) g_backend->Clear(g_state, a[0], rects, a[2], a[3], ArgF(a, 4), a[5]);
     return 0;
@@ -584,35 +641,27 @@ HLE_STDCALL(D3DDevice_CopyRects, 5) {
 
 HLE_STDCALL(D3DDevice_SetViewport, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    FlushPushIfNeeded();
     uint32_t v = a[0];
     gpu::Viewport vp{R32(v), R32(v + 4), R32(v + 8), R32(v + 12), GF(v + 16), GF(v + 20)};
 #ifdef __APPLE__
-    // Detect MC3's bottom-left minimap sub-viewport on the main 640x480 backbuffer and apply
-    // user-configured minimap position / visibility from the iOS launcher or HUD editor.
+    // Detect MC3's bottom-left minimap sub-viewport on the main 640x480/720x480 backbuffer and apply
+    // user-configured minimap position / visibility synchronously via g_state.minimap.
     uint32_t rw = 0, rh = 0;
     if (g_state.rt.header) gpu::SurfaceSize(g_state.rt, rw, rh);
     if (rw >= 600 && rh >= 440 &&
         vp.w >= 64 && vp.w <= 260 && vp.h >= 64 && vp.h <= 260 &&
         vp.x <= 220 && vp.y >= 180) {
-        const gpu::MinimapConfig mm = gpu::GetMinimapConfig();
         const float ox = float(vp.x), oy = float(vp.y), ow = float(vp.w), oh = float(vp.h);
-        if (!mm.visible) {
-            gpu::ReportMinimapFrame(true, true, ox, oy, ow, oh, 0.0f, 0.0f);
-            vp.w = 0;
-            vp.h = 0;
-        } else if (mm.custom) {
-            const float cx = mm.norm_x * float(rw);
-            const float cy = mm.norm_y * float(rh);
-            const float nx = std::clamp(cx - ow * 0.5f, 0.0f, float(rw - vp.w));
-            const float ny = std::clamp(cy - oh * 0.5f, 0.0f, float(rh - vp.h));
-            const float dx = nx - ox;
-            const float dy = ny - oy;
-            vp.x = uint32_t(std::lround(nx));
-            vp.y = uint32_t(std::lround(ny));
-            gpu::ReportMinimapFrame(true, false, ox, oy, ow, oh, dx, dy);
-        } else {
-            gpu::ReportMinimapFrame(false, false, ox, oy, ow, oh, 0.0f, 0.0f);
-        }
+        g_minimap_seen_this_frame = true;
+        g_minimap_have_orig = true;
+        g_minimap_rw = rw;
+        g_minimap_rh = rh;
+        g_minimap_ox = ox;
+        g_minimap_oy = oy;
+        g_minimap_ow = ow;
+        g_minimap_oh = oh;
+        ComputeMinimapState(rw, rh, ox, oy, ow, oh, g_state.minimap, &vp.x, &vp.y, &vp.w, &vp.h);
     }
 #endif
     g_state.viewport = vp;
@@ -625,6 +674,32 @@ HLE_STDCALL(D3DDevice_SetScissors, 3) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     g_state.scissor_count = std::min<uint32_t>(a[0], 8);
     for (uint32_t i = 0; i < g_state.scissor_count * 4; i++) g_state.scissors[i] = R32(a[2] + i * 4);
+#ifdef __APPLE__
+    if (g_state.minimap.active && !g_state.minimap.hidden &&
+        (g_state.minimap.dx != 0.0f || g_state.minimap.dy != 0.0f)) {
+        const auto& mm = g_state.minimap;
+        uint32_t rw = 0, rh = 0;
+        if (g_state.rt.header) gpu::SurfaceSize(g_state.rt, rw, rh);
+        if (rw >= 600 && rh >= 440) {
+            const int32_t id_x = int32_t(std::lround(mm.dx));
+            const int32_t id_y = int32_t(std::lround(mm.dy));
+            for (uint32_t i = 0; i < g_state.scissor_count; ++i) {
+                int32_t x0 = int32_t(g_state.scissors[i * 4 + 0]);
+                int32_t y0 = int32_t(g_state.scissors[i * 4 + 1]);
+                int32_t x1 = int32_t(g_state.scissors[i * 4 + 2]);
+                int32_t y1 = int32_t(g_state.scissors[i * 4 + 3]);
+                if (x1 - x0 <= 320 && y1 - y0 <= 320 &&
+                    x0 >= int32_t(mm.orig_x) - 48 && x1 <= int32_t(mm.orig_x + mm.orig_w) + 48 &&
+                    y0 >= int32_t(mm.orig_y) - 48 && y1 <= int32_t(mm.orig_y + mm.orig_h) + 48) {
+                    g_state.scissors[i * 4 + 0] = uint32_t(std::clamp<int32_t>(x0 + id_x, 0, int32_t(rw)));
+                    g_state.scissors[i * 4 + 1] = uint32_t(std::clamp<int32_t>(y0 + id_y, 0, int32_t(rh)));
+                    g_state.scissors[i * 4 + 2] = uint32_t(std::clamp<int32_t>(x1 + id_x, 0, int32_t(rw)));
+                    g_state.scissors[i * 4 + 3] = uint32_t(std::clamp<int32_t>(y1 + id_y, 0, int32_t(rh)));
+                }
+            }
+        }
+    }
+#endif
     return 0;
 }
 
@@ -638,6 +713,7 @@ HLE_STDCALL(D3DDevice_SetScreenSpaceOffset, 2) {
 // render states
 
 HLE_FASTCALL(D3DDevice_SetRenderState_Simple, 0) {
+    FlushPushIfNeeded();
     uint32_t method = a[0] & 0x1FFC, value = a[1];
     g_state.simple[method >> 2] = value;
     g_state.MarkSimple(method >> 2);
@@ -645,6 +721,7 @@ HLE_FASTCALL(D3DDevice_SetRenderState_Simple, 0) {
 }
 
 HLE_STDCALL(D3DDevice_SetRenderStateNotInline, 2) {
+    FlushPushIfNeeded();
     uint32_t rs = a[0], v = a[1];
     if (rs < gpu::kRsDeferredFirst) {
         uint32_t method = R32(kSimpleEncode + rs * 4) & 0x1FFC;
@@ -755,6 +832,7 @@ HLE_WRAP(D3DDevice_LightEnable, 2) {
 
 HLE_STDCALL(D3DDevice_SetTexture, 2) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    FlushPushIfNeeded();
     uint32_t stage = a[0] & 3, tex = a[1];
     if (g_backend && g_backend->Capturing()) {
         // the texture calls between the draws in an F3 capture's frame.txt
@@ -883,6 +961,7 @@ HLE_STDCALL(D3DDevice_GetVertexShaderFunction, 3) {
 
 HLE_STDCALL(D3DDevice_SetVertexShader, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    FlushPushIfNeeded();
     uint32_t h = a[0];
     g_state.vs_handle = h;
     g_state.vs = nullptr;
@@ -994,6 +1073,7 @@ HLE_STDCALL(D3DDevice_DeletePixelShader, 1) {
 
 HLE_STDCALL(D3DDevice_SetPixelShader, 1) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    FlushPushIfNeeded();
     if (g_backend && g_backend->Capturing()) {
         char b[64];
         snprintf(b, sizeof(b), "SetPixelShader %08X from %08X", a[0], ::kernel::R32(ctx.esp));

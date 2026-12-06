@@ -33,7 +33,4 @@ struct MinimapConfig {
 void SetMinimapConfig(const MinimapConfig& cfg);
 MinimapConfig GetMinimapConfig();
 
-// Internal per-frame minimap transform reported by d3d8 SetViewport for Metal XYZRHW/rect shifting.
-void ReportMinimapFrame(bool active, bool hidden, float orig_x, float orig_y, float orig_w, float orig_h, float dx, float dy);
-
 }  // namespace gpu

@@ -192,6 +192,17 @@ struct State {
     static constexpr size_t kHostCarStride = 16;
     std::array<float, 4 + kHostCars * kHostCarStride> host{};
 
+    // Synchronous per-frame minimap relocation state (traveled through RenderThread::SendState in
+    // exact command order so alpha clears, round masks, 3D roads, and 2D rings never race or leak).
+    struct MinimapState {
+        uint8_t active = 0;
+        uint8_t hidden = 0;
+        uint8_t pad[2] = {};
+        float orig_x = 0.0f, orig_y = 0.0f, orig_w = 0.0f, orig_h = 0.0f;
+        float dx = 0.0f, dy = 0.0f;
+    };
+    MinimapState minimap{};
+
     // The 64 byte pieces of simple (8 KB) and vsc (3 KB) written since the threaded backend last sent them: it compares
     // only those instead of 11 KB on every draw. Every write to simple or vsc marks its piece; a new State has all
     // marked. Not sent and not compared, so it stays the last member.

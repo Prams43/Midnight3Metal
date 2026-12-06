@@ -42,14 +42,6 @@ std::atomic<uint32_t> g_target_fps{60};
 std::mutex g_minimap_lock;
 MinimapConfig g_minimap_cfg{};
 
-struct MinimapFrameState {
-    bool active = false;
-    bool hidden = false;
-    float orig_x = 0.0f, orig_y = 0.0f, orig_w = 0.0f, orig_h = 0.0f;
-    float dx = 0.0f, dy = 0.0f;
-};
-MinimapFrameState g_minimap_frame{};
-
 struct MetalVertex {
     float v[16][4];
 };
@@ -570,10 +562,17 @@ public:
             const double scale_x = double(phys_w) / double(w);
             const double scale_y = double(phys_h) / double(h);
 
-            MinimapFrameState mm{};
-            if (w == guest_width_ && h == guest_height_) {
-                std::lock_guard<std::mutex> lk(g_minimap_lock);
-                mm = g_minimap_frame;
+            const State::MinimapState mm = (w == guest_width_ && h == guest_height_)
+                ? s.minimap : State::MinimapState{};
+
+            if (mask == 8u && w == guest_width_ && h == guest_height_ && minimap_alpha_logs_ < 6) {
+                ++minimap_alpha_logs_;
+                int32_t r0[4] = {};
+                if (count > 0 && rects) std::memcpy(r0, rects, sizeof(r0));
+                LOGR("metal: MinimapAlpha CLEAR #%u cnt=%u r0=(%d,%d,%d,%d) vp=(%u,%u,%u,%u) mm=%d/%d d=(%.0f,%.0f) col=%08X",
+                     minimap_alpha_logs_, count, r0[0], r0[1], r0[2], r0[3],
+                     s.viewport.x, s.viewport.y, s.viewport.w, s.viewport.h,
+                     int(mm.active), int(mm.hidden), mm.dx, mm.dy, color);
             }
 
             std::vector<MTLScissorRect> rs;
@@ -594,8 +593,9 @@ public:
                     int32_t r[4];
                     std::memcpy(r, rects + size_t(i) * sizeof(r), sizeof(r));
                     if (mm.active &&
-                        r[0] >= int32_t(mm.orig_x) - 28 && r[2] <= int32_t(mm.orig_x + mm.orig_w) + 28 &&
-                        r[1] >= int32_t(mm.orig_y) - 28 && r[3] <= int32_t(mm.orig_y + mm.orig_h) + 28) {
+                        (r[2] - r[0]) <= 320 && (r[3] - r[1]) <= 320 &&
+                        r[0] >= int32_t(mm.orig_x) - 48 && r[2] <= int32_t(mm.orig_x + mm.orig_w) + 48 &&
+                        r[1] >= int32_t(mm.orig_y) - 48 && r[3] <= int32_t(mm.orig_y + mm.orig_h) + 48) {
                         if (mm.hidden) continue;
                         r[0] += int32_t(std::lround(mm.dx));
                         r[2] += int32_t(std::lround(mm.dx));
@@ -1004,17 +1004,14 @@ public:
             }
         }
 
-        // Shift or hide 2D XYZRHW minimap frame/blip quads when the user moved or hid the minimap.
-        if (a.pretransformed && has_conv && target_w == guest_width_ && target_h == guest_height_ &&
-            a.vertex_count > 0 && a.vertex_count <= 128 && reg_count > 0) {
-            MinimapFrameState mm{};
-            {
-                std::lock_guard<std::mutex> lk(g_minimap_lock);
-                mm = g_minimap_frame;
-            }
-            if (mm.active) {
-                const float min_x = mm.orig_x - 28.0f, max_x = mm.orig_x + mm.orig_w + 28.0f;
-                const float min_y = mm.orig_y - 28.0f, max_y = mm.orig_y + mm.orig_h + 28.0f;
+        // Shift or hide 2D minimap mask/frame/blip quads synchronously when the user moved or hid the minimap.
+        float minimap_vp_shift_x = 0.0f, minimap_vp_shift_y = 0.0f;
+        const State::MinimapState& mm_state = s.minimap;
+        if (mm_state.active && has_conv && target_w == guest_width_ && target_h == guest_height_ &&
+            a.vertex_count > 0 && a.vertex_count <= 512 && reg_count > 0) {
+            const float min_x = mm_state.orig_x - 36.0f, max_x = mm_state.orig_x + mm_state.orig_w + 36.0f;
+            const float min_y = mm_state.orig_y - 36.0f, max_y = mm_state.orig_y + mm_state.orig_h + 36.0f;
+            if (a.pretransformed) {
                 bool all_in = true;
                 float* verts_f = a.vertices.data();
                 for (uint32_t i = 0; i < a.vertex_count; ++i) {
@@ -1026,13 +1023,45 @@ public:
                     }
                 }
                 if (all_in) {
-                    if (mm.hidden) return;
-                    if (mm.dx != 0.0f || mm.dy != 0.0f) {
+                    if (mm_state.hidden) return;
+                    if (mm_state.dx != 0.0f || mm_state.dy != 0.0f) {
                         for (uint32_t i = 0; i < a.vertex_count; ++i) {
-                            verts_f[size_t(i) * size_t(reg_count) * 4 + 0] += mm.dx;
-                            verts_f[size_t(i) * size_t(reg_count) * 4 + 1] += mm.dy;
+                            verts_f[size_t(i) * size_t(reg_count) * 4 + 0] += mm_state.dx;
+                            verts_f[size_t(i) * size_t(reg_count) * 4 + 1] += mm_state.dy;
                         }
                     }
+                }
+            } else if (!(s.vs_handle & 1) &&
+                       s.viewport.x == 0 && s.viewport.y == 0 &&
+                       s.viewport.w == guest_width_ && s.viewport.h == guest_height_ &&
+                       s.simple[kMColorWriteEnable / 4] == 0x01000000u) {
+                // Non-pretransformed ortho alpha-only mask pass drawn in full-screen viewport
+                float wv[16], wvp[16];
+                MulMat4(s.transforms[256].data(), s.transforms[2].data(), wv);
+                MulMat4(wv, s.transforms[3].data(), wvp);
+                bool all_in = true;
+                const float* verts_f = a.vertices.data();
+                for (uint32_t i = 0; i < a.vertex_count; ++i) {
+                    float p[4] = {
+                        verts_f[size_t(i) * size_t(reg_count) * 4 + 0],
+                        verts_f[size_t(i) * size_t(reg_count) * 4 + 1],
+                        verts_f[size_t(i) * size_t(reg_count) * 4 + 2],
+                        1.0f
+                    };
+                    float c[4];
+                    MulMat4Vec4(wvp, p, c);
+                    if (std::fabs(c[3]) < 1e-5f) { all_in = false; break; }
+                    const float sx = (c[0] / c[3] * 0.5f + 0.5f) * float(target_w);
+                    const float sy = (0.5f - c[1] / c[3] * 0.5f) * float(target_h);
+                    if (sx < min_x || sx > max_x || sy < min_y || sy > max_y) {
+                        all_in = false;
+                        break;
+                    }
+                }
+                if (all_in) {
+                    if (mm_state.hidden) return;
+                    minimap_vp_shift_x = mm_state.dx;
+                    minimap_vp_shift_y = mm_state.dy;
                 }
             }
         }
@@ -1161,39 +1190,13 @@ public:
         }
 
         // Skip draws when viewport was intentionally zeroed (e.g. hidden minimap).
-        if (s.viewport.w == 0 && s.viewport.h == 0) {
-            MinimapFrameState mm{};
-            {
-                std::lock_guard<std::mutex> lk(g_minimap_lock);
-                mm = g_minimap_frame;
-            }
-            if (mm.active && mm.hidden) return;
+        if (s.viewport.w == 0 && s.viewport.h == 0 && s.minimap.active && s.minimap.hidden) {
+            return;
         }
 
         const bool z_en = zs_valid && (s.rs[kRsZEnable] != 0);
         const bool z_wr = zs_valid && (s.simple[kMZWriteEnable / 4] != 0);
         const uint32_t z_fn = s.simple[kMZFunc / 4];
-
-        // Update in-game right-stick 360-degree camera orbit once per frame, and apply it to
-        // main-scene 3D draws (plus half-res light volumes) without affecting minimap/reflections/HUD.
-        UpdateOrbitCamera();
-        const bool is_main_scene_draw = !a.pretransformed &&
-            target_w == guest_width_ && target_h == guest_height_ &&
-            s.viewport.x == 0 && s.viewport.y == 0 &&
-            s.viewport.w == guest_width_ && s.viewport.h == guest_height_;
-        const bool is_half_scene_draw = !a.pretransformed &&
-            target_w * 2 == guest_width_ && target_h * 2 == guest_height_;
-        const float* active_view_ptr = s.transforms[2].data();
-        bool use_orbit_view = false;
-        if (orbit_active_ && (is_main_scene_draw || is_half_scene_draw)) {
-            if (!orbit_v_valid_ || std::memcmp(orbit_v_orig_, s.transforms[2].data(), sizeof(orbit_v_orig_)) != 0) {
-                std::memcpy(orbit_v_orig_, s.transforms[2].data(), sizeof(orbit_v_orig_));
-                BuildOrbitView(s, orbit_v_new_);
-                orbit_v_valid_ = true;
-            }
-            active_view_ptr = orbit_v_new_;
-            use_orbit_view = true;
-        }
 
         // Track main 3D scene target & inject real-time car headlight beams right after opaque
         // geometry (before blended decals/smoke/glass/HUD), matching d3d12.cpp ShadowBeforeDraw.
@@ -1205,7 +1208,7 @@ public:
                 scene_w_ = target_w;
                 scene_h_ = target_h;
                 scene_viewport_ = s.viewport;
-                std::memcpy(scene_view_, active_view_ptr, sizeof(scene_view_));
+                std::memcpy(scene_view_, s.transforms[2].data(), sizeof(scene_view_));
                 std::memcpy(scene_proj_, s.transforms[3].data(), sizeof(scene_proj_));
                 if (s.host[0] >= 1.0f) {
                     scene_host_ = s.host;
@@ -1384,7 +1387,8 @@ public:
                 std::memset(&dc, 0, sizeof(dc));
             }
             FillDrawConstants(s, fk, dc, tex_dims, stage_is_rt, stage_rt_pw, stage_rt_ph,
-                              target_w, target_h, is_prog_vs, a.pretransformed, active_view_ptr);
+                              target_w, target_h, is_prog_vs, a.pretransformed,
+                              minimap_vp_shift_x, minimap_vp_shift_y);
             id<MTLBuffer> dc_buf = nil;
             NSUInteger dc_off = 0;
             if (!AllocateRing(&dc, sizeof(dc), 256, dc_buf, dc_off)) return;
@@ -1406,9 +1410,6 @@ public:
             // programmable vertex shaders, and skip the upload when constants are unchanged.
             if (is_prog_vs) {
                 const void* vsc_src = s.vsc.data();
-                if (use_orbit_view && ApplyOrbitToVsc(s, orbit_v_orig_, orbit_v_new_, scratch_vsc_)) {
-                    vsc_src = scratch_vsc_.data();
-                }
                 if (!bound_vsc_valid_ || std::memcmp(vsc_src, bound_vsc_.data(), sizeof(s.vsc)) != 0) {
                     id<MTLBuffer> vc_buf = nil;
                     NSUInteger vc_off = 0;
@@ -1542,11 +1543,12 @@ public:
         }
         // One-time diagnostic trace of draws writing to or sampling the SignedBlend light-volume RT.
         if (signed_rt_va_) {
-            if (rt_va == signed_rt_va_ && signed_rt_write_logs_ < 8) {
-                const uint64_t sig = (uint64_t(blend_on) << 60) | (uint64_t(blend_op & 0xFFFFu) << 44) |
-                                     (uint64_t(src_b & 0xFFF) << 32) | (uint64_t(dst_b & 0xFFF) << 20) |
-                                     (uint64_t(cw_raw & 0x01010101u) ? (uint64_t(write_mask) << 12) : 0ull) |
-                                     (uint64_t(s.ps ? 1 : 0) << 8) | uint64_t(s.rs[kRsCullMode] & 0xFF);
+            if (rt_va == signed_rt_va_ && signed_rt_write_logs_ < 12) {
+                const uint64_t sig = ((uint64_t(blend_on) << 60) | (uint64_t(blend_op & 0xFFFFu) << 44) |
+                                      (uint64_t(src_b & 0xFFF) << 32) | (uint64_t(dst_b & 0xFFF) << 20) |
+                                      (uint64_t(cw_raw & 0x01010101u) ? (uint64_t(write_mask) << 12) : 0ull) |
+                                      (uint64_t(s.ps ? 1 : 0) << 8)) ^
+                                     (uint64_t(count) << 1) ^ uint64_t(s.rs[kRsCullMode] & 0xFF);
                 if (signed_rt_write_seen_.insert(sig).second) {
                     ++signed_rt_write_logs_;
                     float p0[4] = {}, c0[4] = {1, 1, 1, 1};
@@ -1566,15 +1568,19 @@ public:
             for (int t = 0; t < 4; ++t) {
                 if (!s.textures[t]) continue;
                 TextureDesc td{};
-                if (Describe(s.textures[t], td) && td.data == signed_rt_va_ && signed_rt_read_logs_ < 8) {
-                    const uint64_t sig = (uint64_t(rt_va) << 32) | (uint64_t(blend_on) << 31) |
-                                         (uint64_t(src_b & 0xFFF) << 19) | (uint64_t(dst_b & 0xFFF) << 7) |
-                                         (uint64_t(stage_is_rt[t]) << 6) | uint64_t(t);
+                if (Describe(s.textures[t], td) && td.data == signed_rt_va_ && signed_rt_read_logs_ < 16) {
+                    float c0[4] = {1, 1, 1, 1};
+                    RegSrc s3{};
+                    if (build_reg(3, s3)) ReadReg(s3, 0, has_conv, conv_ptr, reg_count, c0);
+                    const uint32_t cq = (uint32_t(std::clamp(int(c0[0] * 15.0f), 0, 15)) << 8) |
+                                        (uint32_t(std::clamp(int(c0[1] * 15.0f), 0, 15)) << 4) |
+                                        uint32_t(std::clamp(int(c0[2] * 15.0f), 0, 15));
+                    const uint64_t sig = ((uint64_t(rt_va) << 32) | (uint64_t(blend_on) << 31) |
+                                          (uint64_t(src_b & 0xFFF) << 19) | (uint64_t(dst_b & 0xFFF) << 7) |
+                                          (uint64_t(stage_is_rt[t]) << 6) | uint64_t(t)) ^
+                                         (uint64_t(cq) << 48);
                     if (signed_rt_read_seen_.insert(sig).second) {
                         ++signed_rt_read_logs_;
-                        float c0[4] = {1, 1, 1, 1};
-                        RegSrc s3{};
-                        if (build_reg(3, s3)) ReadReg(s3, 0, has_conv, conv_ptr, reg_count, c0);
                         const auto& ts0 = s.tss[0];
                         LOGR("metal: LightRT READ #%u st=%d td=%ux%u fmt=%X hit=%d -> rt=%08X (%ux%u) b=%d(%X/%X op=%X) ps=%d vs=%X at=%d/%X/%u tf=%08X bc=%08X tss0=%u/%u/%u|%u/%u/%u c0=(%.2f,%.2f,%.2f,%.2f)",
                              signed_rt_read_logs_, t, td.width, td.height, td.format, int(stage_is_rt[t]),
@@ -1588,37 +1594,63 @@ public:
                 }
             }
         }
-        // One-time diagnostic trace of blended/additive/stencil 3D draws in Garage sub-viewport
-        // so we can identify MC3's native neon draw calls if they don't use SignedBlend.
-        if (garage_blend_logs_ < 16 && !depth_only && !a.pretransformed &&
+        // One-time diagnostic for minimap alpha-mask / DST_ALPHA draws on main backbuffer.
+        if (s.minimap.active && minimap_alpha_logs_ < 6 && !depth_only &&
             target_w == guest_width_ && target_h == guest_height_ &&
-            s.viewport.w >= 320 && s.viewport.h >= 200 &&
-            (s.viewport.w < target_w || s.viewport.h < target_h) &&
+            (write_mask == MTLColorWriteMaskAlpha ||
+             (blend_on && (src_b == 0x304u || src_b == 0x305u || dst_b == 0x304u || dst_b == 0x305u)))) {
+            const uint64_t msig = (uint64_t(a.pretransformed) << 40) | (uint64_t(write_mask) << 32) |
+                                  (uint64_t(src_b & 0xFFF) << 16) | uint64_t(dst_b & 0xFFF) |
+                                  (uint64_t(s.viewport.w) << 48);
+            if (minimap_alpha_seen_.insert(msig).second) {
+                ++minimap_alpha_logs_;
+                float p0[4] = {};
+                RegSrc s0{};
+                if (build_reg(0, s0)) ReadReg(s0, 0, has_conv, conv_ptr, reg_count, p0);
+                LOGR("metal: MinimapAlpha DRAW #%u pre=%d cnt=%u vp=(%u,%u,%u,%u) b=%d(%X/%X) cw=%X vs=%X v0=(%.1f,%.1f) sh=(%.0f,%.0f)",
+                     minimap_alpha_logs_, int(a.pretransformed), count,
+                     s.viewport.x, s.viewport.y, s.viewport.w, s.viewport.h,
+                     int(blend_on), src_b, dst_b, cw_raw, s.vs_handle,
+                     p0[0], p0[1], minimap_vp_shift_x, minimap_vp_shift_y);
+            }
+        }
+        // One-time diagnostic trace of blended/additive/stencil 3D draws in Garage (state == 5,
+        // full-screen 720x480) so we can identify MC3's native neon draw calls cleanly.
+        if (garage_blend_logs_ < 20 && !depth_only && !a.pretransformed &&
+            target_w == guest_width_ && target_h == guest_height_ &&
             (blend_on || st_en)) {
-            const bool interesting = (dst_b == 1u) || st_en || (blend_op != 0x8006u && blend_op != 0u) ||
-                                     (cw_raw != 0x01010101u && cw_raw != 0x0F0F0F0Fu);
-            if (interesting) {
-                const uint64_t gsig = (uint64_t(s.vs_handle) << 32) ^
-                                      (uint64_t(s.ps ? s.ps->handle : 0u) << 16) ^
-                                      (uint64_t(src_b & 0xFFF) << 8) ^
-                                      (uint64_t(dst_b & 0xFFF)) ^
-                                      (uint64_t(st_en) << 63) ^
-                                      (uint64_t(cw_raw) << 20);
-                if (garage_blend_seen_.insert(gsig).second) {
-                    ++garage_blend_logs_;
-                    float c0[4] = {1, 1, 1, 1};
-                    RegSrc s3{};
-                    if (build_reg(3, s3)) ReadReg(s3, 0, has_conv, conv_ptr, reg_count, c0);
-                    TextureDesc td0{};
-                    const bool has_t0 = s.textures[0] && Describe(s.textures[0], td0);
-                    LOGR("metal: GarageBlend #%u vp=%ux%u prim=%u cnt=%u vs=%X ps=%X b=%d(%X/%X op=%X) z=%d/%d/%X st=%d cw=%X cull=%X tf=%08X pc0=%08X c0=(%.2f,%.2f,%.2f,%.2f) t0=%ux%u:%X(rt=%d)",
-                         garage_blend_logs_, s.viewport.w, s.viewport.h, prim, count,
-                         s.vs_handle, s.ps ? s.ps->handle : 0u, int(blend_on), src_b, dst_b, blend_op,
-                         int(z_en), int(z_wr), z_fn, int(st_en), cw_raw, s.rs[kRsCullMode],
-                         s.rs[kRsTextureFactor], s.simple[kMPsConstant0 / 4],
-                         c0[0], c0[1], c0[2], c0[3],
-                         has_t0 ? td0.width : 0u, has_t0 ? td0.height : 0u, has_t0 ? td0.format : 0u,
-                         int(stage_is_rt[0]));
+            uint8_t* gbase = mem::Base();
+            const uint32_t gso = (gbase && mem::IsCommitted(0x557ED0u))
+                ? *reinterpret_cast<const uint32_t*>(gbase + 0x557ED0u) : 0u;
+            const bool in_garage = (gso >= 0x80000000u && gso < mem::PhysicalEnd() &&
+                                    mem::IsCommitted(gso + 4) &&
+                                    *reinterpret_cast<const uint32_t*>(gbase + gso + 4) == 5u);
+            if (in_garage) {
+                const bool interesting = (dst_b == 1u) || st_en || (blend_op != 0x8006u && blend_op != 0u) ||
+                                         (cw_raw != 0x01010101u && cw_raw != 0x0F0F0F0Fu);
+                if (interesting) {
+                    const uint64_t gsig = (uint64_t(s.vs_handle) << 32) ^
+                                          (uint64_t(s.ps ? s.ps->handle : 0u) << 16) ^
+                                          (uint64_t(src_b & 0xFFF) << 8) ^
+                                          (uint64_t(dst_b & 0xFFF)) ^
+                                          (uint64_t(st_en) << 63) ^
+                                          (uint64_t(cw_raw) << 20);
+                    if (garage_blend_seen_.insert(gsig).second) {
+                        ++garage_blend_logs_;
+                        float c0[4] = {1, 1, 1, 1};
+                        RegSrc s3{};
+                        if (build_reg(3, s3)) ReadReg(s3, 0, has_conv, conv_ptr, reg_count, c0);
+                        TextureDesc td0{};
+                        const bool has_t0 = s.textures[0] && Describe(s.textures[0], td0);
+                        LOGR("metal: GarageBlend #%u vp=%ux%u prim=%u cnt=%u vs=%X ps=%X b=%d(%X/%X op=%X) z=%d/%d/%X st=%d cw=%X cull=%X tf=%08X pc0=%08X c0=(%.2f,%.2f,%.2f,%.2f) t0=%ux%u:%X(rt=%d)",
+                             garage_blend_logs_, s.viewport.w, s.viewport.h, prim, count,
+                             s.vs_handle, s.ps ? s.ps->handle : 0u, int(blend_on), src_b, dst_b, blend_op,
+                             int(z_en), int(z_wr), z_fn, int(st_en), cw_raw, s.rs[kRsCullMode],
+                             s.rs[kRsTextureFactor], s.simple[kMPsConstant0 / 4],
+                             c0[0], c0[1], c0[2], c0[3],
+                             has_t0 ? td0.width : 0u, has_t0 ? td0.height : 0u, has_t0 ? td0.format : 0u,
+                             int(stage_is_rt[0]));
+                    }
                 }
             }
         }
@@ -1731,12 +1763,7 @@ public:
             ++frame_id_;
             scene_rt_va_ = 0;
             scene_has_cars_ = false;
-            orbit_v_valid_ = false;
             g_presented_frames.fetch_add(1, std::memory_order_relaxed);
-            {
-                std::lock_guard<std::mutex> lk(g_minimap_lock);
-                g_minimap_frame.active = false;
-            }
         }
     }
 
@@ -1865,7 +1892,7 @@ private:
     void FillDrawConstants(const State& s, const FixedKey& fk, DrawConstants& dc, const float tex_dims[4][2],
                            const bool stage_is_rt[4], const uint32_t stage_rt_pw[4], const uint32_t stage_rt_ph[4],
                            uint32_t target_w, uint32_t target_h, bool is_prog_vs, bool pretransformed,
-                           const float* view_override = nullptr) {
+                           float vp_shift_x = 0.0f, float vp_shift_y = 0.0f) {
         const float gw = float(target_w ? target_w : guest_width_);
         const float gh = float(target_h ? target_h : guest_height_);
         dc.surf[0] = gw;
@@ -1919,8 +1946,8 @@ private:
             dc.texsize[t][1] = tex_dims[t][1];
             if (stage_is_rt[t] && stage_rt_pw[t] > 0 && stage_rt_ph[t] > 0) {
                 // NV2A samples pixels at integer positions while Metal/D3D12 sample half a pixel on.
-                dc.texsize[t][2] = -0.5f / std::max(tex_dims[t][0], 1.0f);
-                dc.texsize[t][3] = -0.5f / std::max(tex_dims[t][1], 1.0f);
+                dc.texsize[t][2] = -0.5f / float(stage_rt_pw[t]);
+                dc.texsize[t][3] = -0.5f / float(stage_rt_ph[t]);
             }
             const auto& ts = s.tss[size_t(t)];
             dc.bump[t][0] = f32(ts[kTssBumpEnvMat00]);
@@ -1934,7 +1961,7 @@ private:
         // Programmable vertex shaders use vc.c[0..191] instead of fixed-function matrices & lights.
         if (is_prog_vs) return;
 
-        const float* view_m = view_override ? view_override : s.transforms[2].data();
+        const float* view_m = s.transforms[2].data();
         if (!pretransformed) {
             float wv[16], wvp[16], full[16], n[16] = {};
             MulMat4(s.transforms[256].data(), view_m, wv);
@@ -1944,8 +1971,8 @@ private:
             const float vh = vp.h ? float(vp.h) : gh;
             const float sx = vw / gw;
             const float sy = vh / gh;
-            const float ox = (2.0f * vp.x + vw) / gw - 1.0f;
-            const float oy = 1.0f - (2.0f * vp.y + vh) / gh;
+            const float ox = (2.0f * (float(vp.x) + vp_shift_x) + vw) / gw - 1.0f;
+            const float oy = 1.0f - (2.0f * (float(vp.y) + vp_shift_y) + vh) / gh;
             const float vpm[16] = {
                 sx, 0,  0,                  0,
                 0,  sy, 0,                  0,
@@ -2424,172 +2451,6 @@ private:
             dst.pending_stencil_clear = false;
         }
         return true;
-    }
-
-    void UpdateOrbitCamera() {
-        if (orbit_updated_frame_ == frame_id_) return;
-        orbit_updated_frame_ = frame_id_;
-        const double now = CACurrentMediaTime();
-        const float dt = (orbit_last_time_ > 0.0)
-            ? std::clamp(float(now - orbit_last_time_), 0.0f, 0.05f)
-            : (1.0f / 60.0f);
-        orbit_last_time_ = now;
-
-        if (input::GetUiMode() != input::UiMode::Driving) {
-            orbit_yaw_ = 0.0f;
-            orbit_pitch_ = 0.0f;
-            orbit_active_ = false;
-            return;
-        }
-
-        float rx = 0.0f, ry = 0.0f;
-        input::GetRightStick(rx, ry);
-        constexpr float kDead = 0.06f;
-        constexpr float kPi = 3.14159265f;
-        if (std::fabs(rx) > kDead || std::fabs(ry) > kDead) {
-            if (std::fabs(rx) > kDead) {
-                orbit_yaw_ += rx * 2.65f * dt;
-                while (orbit_yaw_ > kPi) orbit_yaw_ -= 2.0f * kPi;
-                while (orbit_yaw_ < -kPi) orbit_yaw_ += 2.0f * kPi;
-            }
-            if (std::fabs(ry) > kDead) {
-                orbit_pitch_ = std::clamp(orbit_pitch_ + ry * 1.40f * dt, -0.26f, 0.52f);
-            }
-        } else if (orbit_active_) {
-            const float decay = std::exp(-7.5f * dt);
-            orbit_yaw_ *= decay;
-            orbit_pitch_ *= decay;
-            if (std::fabs(orbit_yaw_) < 0.002f) orbit_yaw_ = 0.0f;
-            if (std::fabs(orbit_pitch_) < 0.002f) orbit_pitch_ = 0.0f;
-        }
-        orbit_active_ = (std::fabs(orbit_yaw_) > 1e-4f || std::fabs(orbit_pitch_) > 1e-4f);
-    }
-
-    void BuildOrbitView(const State& s, float out[16]) const {
-        const float* v = s.transforms[2].data();
-        const float rx = v[0], ry = v[4], rz = v[8];
-        const float ux = v[1], uy = v[5], uz = v[9];
-        const float c2x = v[2], c2y = v[6], c2z = v[10];
-        const float ex = -(v[12] * rx + v[13] * ux + v[14] * c2x);
-        const float ey = -(v[12] * ry + v[13] * uy + v[14] * c2y);
-        const float ez = -(v[12] * rz + v[13] * uz + v[14] * c2z);
-
-        // Preserve original view/projection handedness (D3D8 LH: proj[11]>0, +Z fwd; RH: proj[11]<0, -Z fwd).
-        const float rh = (s.transforms[3][11] < 0.0f) ? -1.0f : 1.0f;
-        const float fx = c2x * rh, fy = c2y * rh, fz = c2z * rh;
-
-        const float aim_x = ex + fx * 5.2f;
-        const float aim_y = ey + fy * 5.2f;
-        const float aim_z = ez + fz * 5.2f;
-
-        float px = aim_x, py = aim_y, pz = aim_z;
-        float min_eye_y = ey - 0.8f;
-
-        const float* host_src = (s.host[0] >= 1.0f) ? s.host.data()
-                              : (scene_has_cars_ ? scene_host_.data() : nullptr);
-        if (host_src) {
-            const size_t n = std::min<size_t>(size_t(host_src[0]), State::kHostCars);
-            float best_d2 = 18.0f * 18.0f;
-            for (size_t i = 0; i < n; ++i) {
-                const float* m = host_src + 4 + i * State::kHostCarStride;
-                const float cx = m[9], cy = m[10], cz = m[11];
-                if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz)) continue;
-                const float dx = cx - aim_x, dy = cy - aim_y, dz = cz - aim_z;
-                const float d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 < best_d2) {
-                    best_d2 = d2;
-                    px = cx;
-                    py = cy + 0.95f;
-                    pz = cz;
-                    min_eye_y = cy + 0.60f;
-                }
-            }
-        }
-
-        const float ox = ex - px, oy = ey - py, oz = ez - pz;
-        const float dist = std::clamp(std::sqrt(ox * ox + oy * oy + oz * oz), 3.2f, 14.0f);
-        const float base_yaw = std::atan2(ox, oz);
-        const float base_pitch = std::asin(std::clamp(oy / dist, -0.75f, 0.75f));
-        const float ny = base_yaw + orbit_yaw_;
-        const float np = std::clamp(base_pitch + orbit_pitch_, 0.04f, 0.92f);
-
-        const float cp = std::cos(np);
-        const float nx = px + std::sin(ny) * cp * dist;
-        const float ny_eye = std::max(py + std::sin(np) * dist, min_eye_y);
-        const float nz = pz + std::cos(ny) * cp * dist;
-
-        // Build left-handed D3D8 LookAt view matrix matching debug_tools.cpp ToView.
-        float dfx = px - nx, dfy = py - ny_eye, dfz = pz - nz;
-        const float flen = std::sqrt(dfx * dfx + dfy * dfy + dfz * dfz);
-        if (flen > 1e-5f) { dfx /= flen; dfy /= flen; dfz /= flen; }
-        else { dfx = 0.0f; dfy = 0.0f; dfz = 1.0f; }
-
-        // Match original handedness (LH: right = up x fwd, col2 = +fwd; RH: right = fwd x up, col2 = -fwd).
-        float drx = dfz * rh, dry = 0.0f, drz = -dfx * rh;
-        const float rlen = std::sqrt(drx * drx + drz * drz);
-        if (rlen > 1e-5f) { drx /= rlen; drz /= rlen; }
-        else { drx = 1.0f; drz = 0.0f; }
-
-        // up = (LH: fwd x right, RH: right x fwd)
-        const float dux = (dfy * drz - dfz * dry) * rh;
-        const float duy = (dfz * drx - dfx * drz) * rh;
-        const float duz = (dfx * dry - dfy * drx) * rh;
-
-        const float oc2x = dfx * rh, oc2y = dfy * rh, oc2z = dfz * rh;
-        out[0] = drx; out[1] = dux; out[2] = oc2x; out[3] = 0.0f;
-        out[4] = dry; out[5] = duy; out[6] = oc2y; out[7] = 0.0f;
-        out[8] = drz; out[9] = duz; out[10] = oc2z; out[11] = 0.0f;
-        out[12] = -(drx * nx + dry * ny_eye + drz * nz);
-        out[13] = -(dux * nx + duy * ny_eye + duz * nz);
-        out[14] = -(oc2x * nx + oc2y * ny_eye + oc2z * nz);
-        out[15] = 1.0f;
-    }
-
-    static bool ApplyOrbitToVsc(const State& s, const float v_orig[16], const float v_new[16],
-                                std::array<std::array<float, 4>, 192>& out_vsc) {
-        const float* proj = s.transforms[3].data();
-        float vp_orig[16], inv_vp[16], vp_new[16], m_clip[16];
-        MulMat4(v_orig, proj, vp_orig);
-        if (!InvertMat4(vp_orig, inv_vp)) return false;
-        MulMat4(v_new, proj, vp_new);
-        MulMat4(inv_vp, vp_new, m_clip);
-
-        // MC3 car/ped/light-volume vertex programs store transpose(W * V * P) in c4..c7 (vsc[100..103])
-        // or c0..c3 (vsc[96..99]). Verify W = wvp * inv(vp_orig) is a rigid/affine world matrix
-        // before replacing it with W * V_orbit * P = wvp * m_clip.
-        auto try_slot = [&](size_t base_reg) -> bool {
-            float wvp[16], w[16];
-            for (int r = 0; r < 4; ++r) {
-                for (int c = 0; c < 4; ++c) {
-                    wvp[r * 4 + c] = s.vsc[base_reg + size_t(c)][size_t(r)];
-                }
-            }
-            MulMat4(wvp, inv_vp, w);
-            for (float f : w) {
-                if (!std::isfinite(f)) return false;
-            }
-            if (std::fabs(w[3]) > 0.02f || std::fabs(w[7]) > 0.02f ||
-                std::fabs(w[11]) > 0.02f || std::fabs(w[15] - 1.0f) > 0.02f) {
-                return false;
-            }
-            for (int r = 0; r < 3; ++r) {
-                const float n = std::sqrt(w[r * 4 + 0] * w[r * 4 + 0] +
-                                          w[r * 4 + 1] * w[r * 4 + 1] +
-                                          w[r * 4 + 2] * w[r * 4 + 2]);
-                if (n < 0.05f || n > 20.0f) return false;
-            }
-            float wvp_new[16];
-            MulMat4(wvp, m_clip, wvp_new);
-            out_vsc = s.vsc;
-            for (int r = 0; r < 4; ++r) {
-                for (int c = 0; c < 4; ++c) {
-                    out_vsc[base_reg + size_t(c)][size_t(r)] = wvp_new[r * 4 + c];
-                }
-            }
-            return true;
-        };
-
-        return try_slot(100) || try_slot(96);
     }
 
     void ApplyHeadlightBeams() {
@@ -3358,18 +3219,7 @@ private:
     bool scene_has_cars_ = false;
     uint64_t beam_done_frame_ = 0;
 
-    // In-game right-stick 360-degree chase camera orbit
-    float orbit_yaw_ = 0.0f;
-    float orbit_pitch_ = 0.0f;
-    double orbit_last_time_ = 0.0;
-    uint64_t orbit_updated_frame_ = 0;
-    bool orbit_active_ = false;
-    float orbit_v_orig_[16] = {};
-    float orbit_v_new_[16] = {};
-    bool orbit_v_valid_ = false;
-    std::array<std::array<float, 4>, 192> scratch_vsc_{};
-
-    // One-time light-volume & Garage blend diagnostics
+    // One-time light-volume, minimap alpha, and Garage blend diagnostics
     uint32_t signed_rt_va_ = 0;
     uint32_t signed_rt_clear_logs_ = 0;
     uint32_t signed_rt_colored_clear_logs_ = 0;
@@ -3377,6 +3227,8 @@ private:
     uint32_t signed_rt_read_logs_ = 0;
     std::unordered_set<uint64_t> signed_rt_write_seen_;
     std::unordered_set<uint64_t> signed_rt_read_seen_;
+    uint32_t minimap_alpha_logs_ = 0;
+    std::unordered_set<uint64_t> minimap_alpha_seen_;
     uint32_t garage_blend_logs_ = 0;
     std::unordered_set<uint64_t> garage_blend_seen_;
 
@@ -3438,18 +3290,6 @@ void SetMinimapConfig(const MinimapConfig& cfg) {
 MinimapConfig GetMinimapConfig() {
     std::lock_guard<std::mutex> lk(g_minimap_lock);
     return g_minimap_cfg;
-}
-
-void ReportMinimapFrame(bool active, bool hidden, float orig_x, float orig_y, float orig_w, float orig_h, float dx, float dy) {
-    std::lock_guard<std::mutex> lk(g_minimap_lock);
-    g_minimap_frame.active = active;
-    g_minimap_frame.hidden = hidden;
-    g_minimap_frame.orig_x = orig_x;
-    g_minimap_frame.orig_y = orig_y;
-    g_minimap_frame.orig_w = orig_w;
-    g_minimap_frame.orig_h = orig_h;
-    g_minimap_frame.dx = dx;
-    g_minimap_frame.dy = dy;
 }
 
 std::unique_ptr<Backend> CreateBackend() {
