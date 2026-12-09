@@ -534,8 +534,10 @@ HLE_STDCALL(D3DDevice_GetDepthStencilSurface2, 0) {
 
 namespace {
 std::atomic<uint32_t> g_presents{0};
-#ifdef __APPLE__
 bool g_minimap_seen_this_frame = false;
+std::atomic<uint32_t> g_minimap_present_streak{0};
+std::atomic<uint32_t> g_minimap_absent_streak{0};
+#ifdef __APPLE__
 bool g_minimap_have_orig = false;
 uint32_t g_minimap_rw = 0, g_minimap_rh = 0;
 float g_minimap_ox = 0.0f, g_minimap_oy = 0.0f, g_minimap_ow = 0.0f, g_minimap_oh = 0.0f;
@@ -608,6 +610,13 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     W32(g_buffers[0] + 4, data);
     W32(g_buffers[0] + 8, lk);
     g_state.rt = SurfaceOf(Dev(kDevRenderTarget));
+    if (g_minimap_seen_this_frame) {
+        g_minimap_absent_streak.store(0, std::memory_order_relaxed);
+        g_minimap_present_streak.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_minimap_present_streak.store(0, std::memory_order_relaxed);
+        g_minimap_absent_streak.fetch_add(1, std::memory_order_relaxed);
+    }
 #ifdef __APPLE__
     // Persist minimap relocation state into the start of the next driving frame so any
     // pre-viewport alpha clear (D3DCLEAR_TARGET_A) or circular alpha-mask draw shifts
@@ -618,8 +627,8 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     } else {
         g_state.minimap = {};
     }
-    g_minimap_seen_this_frame = false;
 #endif
+    g_minimap_seen_this_frame = false;
     uint32_t n = Dev(kDevSwapCount) + 1;
     SetDev(kDevSwapCount, n);
     return n;
@@ -644,16 +653,16 @@ HLE_STDCALL(D3DDevice_SetViewport, 1) {
     FlushPushIfNeeded();
     uint32_t v = a[0];
     gpu::Viewport vp{R32(v), R32(v + 4), R32(v + 8), R32(v + 12), GF(v + 16), GF(v + 20)};
-#ifdef __APPLE__
-    // Detect MC3's bottom-left minimap sub-viewport on the main 640x480/720x480 backbuffer and apply
-    // user-configured minimap position / visibility synchronously via g_state.minimap.
+    // Detect MC3's bottom-left minimap sub-viewport on the main 640x480/720x480 backbuffer.
+    // On iOS this also applies user-configured minimap position / visibility synchronously.
     uint32_t rw = 0, rh = 0;
     if (g_state.rt.header) gpu::SurfaceSize(g_state.rt, rw, rh);
     if (rw >= 600 && rh >= 440 &&
         vp.w >= 64 && vp.w <= 260 && vp.h >= 64 && vp.h <= 260 &&
         vp.x <= 220 && vp.y >= 180) {
-        const float ox = float(vp.x), oy = float(vp.y), ow = float(vp.w), oh = float(vp.h);
         g_minimap_seen_this_frame = true;
+#ifdef __APPLE__
+        const float ox = float(vp.x), oy = float(vp.y), ow = float(vp.w), oh = float(vp.h);
         g_minimap_have_orig = true;
         g_minimap_rw = rw;
         g_minimap_rh = rh;
@@ -662,8 +671,8 @@ HLE_STDCALL(D3DDevice_SetViewport, 1) {
         g_minimap_ow = ow;
         g_minimap_oh = oh;
         ComputeMinimapState(rw, rh, ox, oy, ow, oh, g_state.minimap, &vp.x, &vp.y, &vp.w, &vp.h);
-    }
 #endif
+    }
     g_state.viewport = vp;
     g_state.scissor_count = 0;
     UpdateViewportConstants();
@@ -1451,6 +1460,14 @@ void Walk(uint32_t end) {
     g_walk = end;
 }
 }  // namespace
+
+uint32_t MinimapPresentStreak() {
+    return g_minimap_present_streak.load(std::memory_order_relaxed);
+}
+
+uint32_t MinimapAbsentStreak() {
+    return g_minimap_absent_streak.load(std::memory_order_relaxed);
+}
 }  // namespace d3d
 
 HLE_STDCALL(D3DDevice_DrawVerticesUP, 4) {

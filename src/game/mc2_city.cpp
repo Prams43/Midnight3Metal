@@ -2147,7 +2147,6 @@ X86_FUNC(sub_00021410) {
 }
 
 X86_FUNC(sub_00278270) {
-    Mc3NotifyRaceSessionStarting("SetupNextCareerEvent");
     if (g_enabled && g_mc2_career_mode) {
         SaveRetailCareer(base);
         int career_city = mc2::GetCurrentCareerCity();

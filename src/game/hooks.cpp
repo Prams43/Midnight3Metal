@@ -21,6 +21,7 @@
 #endif
 
 #include "core/input.h"
+#include "xdk/d3d8.h"
 #include "debug_tools.h"
 #include "mc2_career_test.h"
 #include "mc2_career_bridge.h"
@@ -33,10 +34,8 @@ void LogDrivingSnapshot(const char* tag);
 }
 
 X86_EXTERN_FUNC(sub_0001D9B0);  // mcGame::ShouldRunPauseUpdateLoopOnly
-X86_EXTERN_FUNC(__imp__sub_0026B8E0);  // mcRaceConfig::InitFromCityRace
 #ifndef _WIN32
 X86_EXTERN_FUNC(__imp__sub_00277EE0);  // mcProgressManager::ReportRaceResult
-X86_EXTERN_FUNC(__imp__sub_00278270);  // mcPgCareer::SetupNextCareerEvent
 X86_EXTERN_FUNC(__imp__sub_001CD73A);  // mcRaceManager::SetupCareerRace
 #endif
 
@@ -397,27 +396,30 @@ void Mc3MainLoopPadProbe(X86Context& ctx, uint8_t* base) {
     Mc3EnhancedTrafficTick(ctx, base);
 
     // Report UI mode to touch overlays (iOS native racing vs menu/garage/pause/post-race HUD).
-    // State 2 remains set while Pause, GPS Map, or Post-Race Results/Menu overlays are open.
-    // Combine MC3's native pause gate (gGameState+9, sub_0001D9B0 ShouldRunPauseUpdateLoopOnly,
-    // scaled dt 0x4B2D48), active movie playback (0x50F19C), live mcUiScreen::Draw (0x154B20) /
-    // mcUiManager (0x50F148) menu widgets, and mcProgressManager::ReportRaceResult (0x277EE0)
-    // so winning/finishing a race switches automatically to Menu HUD and returning to driving
-    // switches back cleanly.
+    // State 2 remains set while Pause, GPS Map, Auto-Save, or Post-Race Results/Menu overlays
+    // are open, and during Post-Race/Auto-Save MC3 keeps sim_dt > 0 while hiding the driving
+    // minimap HUD. Combine MC3's native pause gate (gGameState+9, sub_0001D9B0, scaled dt),
+    // movie playback (0x50F19C), live mcUiScreen::Draw (0x154B20) / mcUiManager (0x50F148),
+    // mcProgressManager::ReportRaceResult (0x277EE0), and MC3's live minimap viewport presence
+    // so Auto-Save and Post-Race menus stay in Menu HUD and returning to Cruise/Restart
+    // switches back to Driving HUD the moment the driving HUD reappears.
     {
         static uint32_t zero_dt_ticks = 0;
         static uint32_t drive_ticks = 0;
         static uint32_t s2_drive_ticks = 0;
-        static bool was_paused_overlay = false;
-        static bool post_race_saw_ui = false;
-        static uint32_t post_race_ui_gone_ticks = 0;
+        static bool minimap_supported = false;
+        static bool post_race_saw_minimap_off = false;
         static int last_ui_mode = -1;
         const uint64_t cur_tick = g_main_loop_tick.fetch_add(1, std::memory_order_relaxed) + 1u;
         const bool in_world = (ctx.eax == 2);
         const bool movie_playing = (movie != 0u && (movie_flags & 1u) != 0u);
+        const uint32_t mm_present = d3d::MinimapPresentStreak();
+        const uint32_t mm_absent = d3d::MinimapAbsentStreak();
         bool pause_flag = false;
         bool pause_loop = false;
         bool live_draw_menu = false;
         bool mgr_menu_active = false;
+        bool hud_hidden = false;
         bool post_race = false;
 
         if (!in_world) {
@@ -431,9 +433,7 @@ void Mc3MainLoopPadProbe(X86Context& ctx, uint8_t* base) {
             g_s2_mgr_baseline_holder = 0;
             g_s2_mgr_baseline_widget = 0;
             g_s2_mgr_baseline_visible = false;
-            was_paused_overlay = false;
-            post_race_saw_ui = false;
-            post_race_ui_gone_ticks = 0;
+            post_race_saw_minimap_off = false;
         }
 
         if (in_world && base) {
@@ -449,16 +449,11 @@ void Mc3MainLoopPadProbe(X86Context& ctx, uint8_t* base) {
         const float sim_dt = (in_world && mem::IsCommitted(0x4B2D48u)) ? X86_MEMF32(0x4B2D48u) : 0.0f;
 
         if (in_world && base) {
-            if (was_paused_overlay && !paused_overlay) {
-                if (g_post_race_menu.exchange(false, std::memory_order_acq_rel)) {
-                    LOGR("MC3: unpause -> post_race_menu=0");
-                }
-                post_race_saw_ui = false;
-                post_race_ui_gone_ticks = 0;
-            }
-            was_paused_overlay = paused_overlay;
-
             post_race = g_post_race_menu.load(std::memory_order_acquire);
+
+            if (!paused_overlay && !post_race && sim_dt > 0.0f && mm_present >= 20u) {
+                minimap_supported = true;
+            }
 
             // 1) Live mcUiScreen::Draw (0x00154B20) in state 2.
             const bool draw_recent =
@@ -512,28 +507,33 @@ void Mc3MainLoopPadProbe(X86Context& ctx, uint8_t* base) {
                 }
             }
 
-            // 3) Reconcile post-race latch if a post-race UI screen appeared and then closed.
-            const bool live_ui_menu = live_draw_menu || mgr_menu_active;
+            // 3) Live driving HUD / minimap absence detector.
+            // During Auto-Save, Post-Race Results, Unlock popups, Post-Race Menu, Replays,
+            // and in-world dialogs MC3 hides the bottom-left driving minimap; as soon as the
+            // player returns to Cruise or restarts a race, the minimap immediately resumes.
             if (post_race) {
-                if (live_ui_menu || paused_overlay) {
-                    post_race_saw_ui = true;
-                    post_race_ui_gone_ticks = 0;
-                } else if (post_race_saw_ui && sim_dt > 0.0f) {
-                    if (++post_race_ui_gone_ticks >= 20u) {
-                        g_post_race_menu.store(false, std::memory_order_release);
-                        post_race = false;
-                        post_race_saw_ui = false;
-                        post_race_ui_gone_ticks = 0;
-                        LOGR("MC3: post-race UI closed -> post_race_menu=0");
-                    }
+                if (mm_absent >= 5u) {
+                    post_race_saw_minimap_off = true;
+                }
+                const uint64_t start_tick = g_post_race_tick.load(std::memory_order_acquire);
+                if (post_race_saw_minimap_off && !paused_overlay && sim_dt > 0.0f &&
+                    mm_present >= 3u && cur_tick >= start_tick && (cur_tick - start_tick) >= 60u) {
+                    g_post_race_menu.store(false, std::memory_order_release);
+                    post_race = false;
+                    post_race_saw_minimap_off = false;
+                    LOGR("MC3: driving minimap resumed -> post_race_menu=0");
                 }
             } else {
-                post_race_saw_ui = false;
-                post_race_ui_gone_ticks = 0;
+                post_race_saw_minimap_off = false;
+            }
+
+            if (minimap_supported && mm_absent >= 18u) {
+                hud_hidden = true;
             }
         }
 
-        const bool menu_overlay = paused_overlay || live_draw_menu || mgr_menu_active || post_race;
+        const bool menu_overlay =
+            paused_overlay || live_draw_menu || mgr_menu_active || hud_hidden || post_race;
         input::UiMode target_mode = input::GetUiMode();
         if (in_world && !menu_overlay && sim_dt > 0.0f) {
             zero_dt_ticks = 0;
@@ -549,11 +549,12 @@ void Mc3MainLoopPadProbe(X86Context& ctx, uint8_t* base) {
         const int mode_int = static_cast<int>(target_mode);
         if (mode_int != last_ui_mode) {
             last_ui_mode = mode_int;
-            LOGR("MC3: ui_mode -> %s (state=%u pause=%u/%u movie=%u draw=%u(list=%u,vt=%08X) mgr=%u post_race=%u dt=%.4f)",
+            LOGR("MC3: ui_mode -> %s (state=%u pause=%u/%u movie=%u draw=%u(list=%u,vt=%08X) mgr=%u hud_off=%u mm=%u/%u post_race=%u dt=%.4f)",
                  target_mode == input::UiMode::Driving ? "Driving" : "Menu",
                  ctx.eax, unsigned(pause_flag), unsigned(pause_loop), unsigned(movie_playing),
                  unsigned(live_draw_menu), unsigned(g_s2_menu_draw_has_list), g_s2_menu_draw_vt,
-                 unsigned(mgr_menu_active), unsigned(post_race), sim_dt);
+                 unsigned(mgr_menu_active), unsigned(hud_hidden), mm_present, mm_absent,
+                 unsigned(post_race), sim_dt);
         }
     }
 
@@ -659,14 +660,13 @@ void Mc3FlashDrawProbe(X86Context& ctx, uint8_t* base) {
 void Mc3NotifyReportRaceResult(uint32_t result_code, bool entering) {
     if (entering) {
         g_in_report_race_result.fetch_add(1, std::memory_order_acq_rel);
-        // 0 = Win, 1 = Lost: MC3 opens Post-Race Results/Unlocks/Menu while state stays 2.
-        // 2 = Cancelled, 3 = Retry: race exited/restarted immediately.
+        // 0 = Win, 1 = Lost: MC3 opens Post-Race Results, Auto-Save, Unlocks, and Post-Race
+        // Menu while state stays 2. Keep Menu HUD latched until driving actually resumes
+        // (minimap HUD reappears, SetupCareerRace starts a new race, or state leaves 2).
         if (result_code == 0u || result_code == 1u) {
             g_post_race_menu.store(true, std::memory_order_release);
             g_post_race_tick.store(g_main_loop_tick.load(std::memory_order_relaxed), std::memory_order_release);
             LOGR("MC3: ReportRaceResult code=%u -> post_race_menu=1", result_code);
-        } else if (g_post_race_menu.exchange(false, std::memory_order_acq_rel)) {
-            LOGR("MC3: ReportRaceResult code=%u -> post_race_menu=0", result_code);
         }
     } else {
         g_in_report_race_result.fetch_sub(1, std::memory_order_acq_rel);
@@ -678,18 +678,11 @@ void Mc3NotifyRaceSessionStarting(const char* source) {
     if (!g_post_race_menu.load(std::memory_order_acquire)) return;
     const uint64_t now_tick = g_main_loop_tick.load(std::memory_order_relaxed);
     const uint64_t start_tick = g_post_race_tick.load(std::memory_order_acquire);
-    if (now_tick >= start_tick && (now_tick - start_tick) >= 90u) {
+    if (now_tick >= start_tick && (now_tick - start_tick) >= 180u) {
         if (g_post_race_menu.exchange(false, std::memory_order_acq_rel)) {
             LOGR("MC3: %s -> post_race_menu=0", source ? source : "session");
         }
     }
-}
-
-// Track native race/cruise session starts so the post-race menu latch clears
-// cleanly if the player selects Continue/Cruise or Restart without leaving state 2.
-X86_FUNC(sub_0026B8E0) {
-    Mc3NotifyRaceSessionStarting("InitFromCityRace");
-    __imp__sub_0026B8E0(ctx, base);
 }
 
 #ifndef _WIN32
@@ -698,11 +691,6 @@ X86_FUNC(sub_00277EE0) {
     Mc3NotifyReportRaceResult(result_code, true);
     __imp__sub_00277EE0(ctx, base);
     Mc3NotifyReportRaceResult(result_code, false);
-}
-
-X86_FUNC(sub_00278270) {
-    Mc3NotifyRaceSessionStarting("SetupNextCareerEvent");
-    __imp__sub_00278270(ctx, base);
 }
 
 X86_FUNC(sub_001CD73A) {
