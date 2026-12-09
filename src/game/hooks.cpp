@@ -6,6 +6,7 @@
 #include "app/app.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -32,12 +33,58 @@ void LogDrivingSnapshot(const char* tag);
 }
 
 X86_EXTERN_FUNC(sub_0001D9B0);  // mcGame::ShouldRunPauseUpdateLoopOnly
+X86_EXTERN_FUNC(__imp__sub_0026B8E0);  // mcRaceConfig::InitFromCityRace
+#ifndef _WIN32
+X86_EXTERN_FUNC(__imp__sub_00277EE0);  // mcProgressManager::ReportRaceResult
+X86_EXTERN_FUNC(__imp__sub_00278270);  // mcPgCareer::SetupNextCareerEvent
+X86_EXTERN_FUNC(__imp__sub_001CD73A);  // mcRaceManager::SetupCareerRace
+#endif
 
 namespace {
 constexpr uint32_t kMcpxBase = 0xFE800000;
 constexpr uint32_t kMcpxSize = 0x00800000;
 std::chrono::steady_clock::time_point g_counter_start;
 uint32_t g_active_flash_self = 0;
+
+std::atomic<uint64_t> g_main_loop_tick{0};
+std::atomic<bool> g_post_race_menu{false};
+std::atomic<uint64_t> g_post_race_tick{0};
+std::atomic<uint32_t> g_in_report_race_result{0};
+
+uint64_t g_s2_menu_draw_tick = 0;
+uint32_t g_s2_menu_draw_vt = 0;
+bool g_s2_menu_draw_has_list = false;
+uint32_t g_s2_baseline_vts[4] = {};
+uint32_t g_s2_baseline_vt_count = 0;
+
+bool g_s2_mgr_baseline_set = false;
+uint32_t g_s2_mgr_baseline_holder = 0;
+uint32_t g_s2_mgr_baseline_widget = 0;
+bool g_s2_mgr_baseline_visible = false;
+
+inline bool ValidGuestRange(uint32_t addr, uint32_t size) {
+    if (addr < 0x80000000u || size == 0u) return false;
+    const uint32_t end = addr + size;
+    if (end < addr || end > mem::PhysicalEnd()) return false;
+    return mem::IsCommitted(addr) && mem::IsCommitted(end - 1u);
+}
+
+bool HasVisibleListWidget(uint8_t* base, uint32_t screen, uint32_t* out_widget = nullptr) {
+    if (!base || !ValidGuestRange(screen, 0x100u)) return false;
+    for (uint32_t off : {0xFCu, 0xF8u}) {
+        const uint32_t w = X86_MEM32(screen + off);
+        if (!ValidGuestRange(w, 0x304u)) continue;
+        const uint8_t f = X86_MEM8(w + 0x44u);
+        if ((f & 1u) == 0u) continue;
+        const uint32_t items = X86_MEM32(w + 0x258u);
+        const int32_t cursor = static_cast<int32_t>(X86_MEM32(w + 0x25Cu));
+        if (items < 64u && cursor >= 0 && static_cast<uint32_t>(cursor) <= items) {
+            if (out_widget) *out_widget = w;
+            return true;
+        }
+    }
+    return false;
+}
 
 inline uint32_t CallGuestNoArgs(X86Context& ctx, uint8_t* base, void (*fn)(X86Context&, uint8_t*)) {
     const uint32_t eax = ctx.eax, ecx = ctx.ecx, edx = ctx.edx, esp = ctx.esp;
@@ -349,47 +396,164 @@ void Mc3MainLoopPadProbe(X86Context& ctx, uint8_t* base) {
     extern void Mc3EnhancedTrafficTick(X86Context&, uint8_t*);
     Mc3EnhancedTrafficTick(ctx, base);
 
-    // Report UI mode to touch overlays (iOS native racing vs menu/garage/pause HUD).
-    // State 2 remains set while the pause menu or GPS map is open; match MC3's native
-    // simulation pause gate (gGameState+9 and sub_0001D9B0 ShouldRunPauseUpdateLoopOnly)
-    // in addition to scaled simulation dt (0x4B2D48) so pressing START/PAUSE switches
-    // immediately to Menu HUD and resuming switches back to Driving HUD.
+    // Report UI mode to touch overlays (iOS native racing vs menu/garage/pause/post-race HUD).
+    // State 2 remains set while Pause, GPS Map, or Post-Race Results/Menu overlays are open.
+    // Combine MC3's native pause gate (gGameState+9, sub_0001D9B0 ShouldRunPauseUpdateLoopOnly,
+    // scaled dt 0x4B2D48), active movie playback (0x50F19C), live mcUiScreen::Draw (0x154B20) /
+    // mcUiManager (0x50F148) menu widgets, and mcProgressManager::ReportRaceResult (0x277EE0)
+    // so winning/finishing a race switches automatically to Menu HUD and returning to driving
+    // switches back cleanly.
     {
         static uint32_t zero_dt_ticks = 0;
         static uint32_t drive_ticks = 0;
+        static uint32_t s2_drive_ticks = 0;
+        static bool was_paused_overlay = false;
+        static bool post_race_saw_ui = false;
+        static uint32_t post_race_ui_gone_ticks = 0;
         static int last_ui_mode = -1;
+        const uint64_t cur_tick = g_main_loop_tick.fetch_add(1, std::memory_order_relaxed) + 1u;
         const bool in_world = (ctx.eax == 2);
+        const bool movie_playing = (movie != 0u && (movie_flags & 1u) != 0u);
         bool pause_flag = false;
         bool pause_loop = false;
+        bool live_draw_menu = false;
+        bool mgr_menu_active = false;
+        bool post_race = false;
+
+        if (!in_world) {
+            g_post_race_menu.store(false, std::memory_order_release);
+            s2_drive_ticks = 0;
+            g_s2_menu_draw_tick = 0;
+            g_s2_menu_draw_vt = 0;
+            g_s2_menu_draw_has_list = false;
+            g_s2_baseline_vt_count = 0;
+            g_s2_mgr_baseline_set = false;
+            g_s2_mgr_baseline_holder = 0;
+            g_s2_mgr_baseline_widget = 0;
+            g_s2_mgr_baseline_visible = false;
+            was_paused_overlay = false;
+            post_race_saw_ui = false;
+            post_race_ui_gone_ticks = 0;
+        }
+
         if (in_world && base) {
-            if (mem::IsCommitted(0x557ED0)) {
-                const uint32_t state_obj = X86_MEM32(0x557ED0);
-                if (state_obj >= 0x80000000u && state_obj + 16 < mem::PhysicalEnd() &&
-                    mem::IsCommitted(state_obj + 9)) {
-                    pause_flag = (X86_MEM8(state_obj + 9) != 0);
+            if (mem::IsCommitted(0x557ED0u)) {
+                const uint32_t state_obj = X86_MEM32(0x557ED0u);
+                if (ValidGuestRange(state_obj, 16u)) {
+                    pause_flag = (X86_MEM8(state_obj + 9u) != 0u);
                 }
             }
-            pause_loop = (CallGuestNoArgs(ctx, base, sub_0001D9B0) & 0xFFu) != 0;
+            pause_loop = (CallGuestNoArgs(ctx, base, sub_0001D9B0) & 0xFFu) != 0u;
         }
-        const bool paused_overlay = pause_flag || pause_loop;
-        const float sim_dt = (in_world && mem::IsCommitted(0x4B2D48)) ? X86_MEMF32(0x4B2D48) : 0.0f;
+        const bool paused_overlay = pause_flag || pause_loop || movie_playing;
+        const float sim_dt = (in_world && mem::IsCommitted(0x4B2D48u)) ? X86_MEMF32(0x4B2D48u) : 0.0f;
+
+        if (in_world && base) {
+            if (was_paused_overlay && !paused_overlay) {
+                if (g_post_race_menu.exchange(false, std::memory_order_acq_rel)) {
+                    LOGR("MC3: unpause -> post_race_menu=0");
+                }
+                post_race_saw_ui = false;
+                post_race_ui_gone_ticks = 0;
+            }
+            was_paused_overlay = paused_overlay;
+
+            post_race = g_post_race_menu.load(std::memory_order_acquire);
+
+            // 1) Live mcUiScreen::Draw (0x00154B20) in state 2.
+            const bool draw_recent =
+                (g_s2_menu_draw_tick != 0u && cur_tick >= g_s2_menu_draw_tick &&
+                 (cur_tick - g_s2_menu_draw_tick) <= 2u);
+            if (!paused_overlay && !post_race && sim_dt > 0.0f && s2_drive_ticks < 15u &&
+                draw_recent && !g_s2_menu_draw_has_list && g_s2_menu_draw_vt != 0u) {
+                bool known = false;
+                for (uint32_t i = 0; i < g_s2_baseline_vt_count; ++i) {
+                    if (g_s2_baseline_vts[i] == g_s2_menu_draw_vt) {
+                        known = true;
+                        break;
+                    }
+                }
+                if (!known && g_s2_baseline_vt_count < 4u) {
+                    g_s2_baseline_vts[g_s2_baseline_vt_count++] = g_s2_menu_draw_vt;
+                }
+            }
+            bool draw_is_baseline = false;
+            if (draw_recent && g_s2_menu_draw_vt != 0u) {
+                for (uint32_t i = 0; i < g_s2_baseline_vt_count; ++i) {
+                    if (g_s2_baseline_vts[i] == g_s2_menu_draw_vt) {
+                        draw_is_baseline = true;
+                        break;
+                    }
+                }
+            }
+            live_draw_menu = draw_recent && (g_s2_menu_draw_has_list || !draw_is_baseline);
+
+            // 2) Live mcUiManager (0x50F148) visible list widget in state 2 (ignoring stale state-7 baseline).
+            if (mem::IsCommitted(0x50F148u)) {
+                const uint32_t manager = X86_MEM32(0x50F148u);
+                const uint32_t holder = ValidGuestRange(manager, 16u) ? X86_MEM32(manager + 12u) : 0u;
+                uint32_t mgr_widget = 0;
+                const bool mgr_visible = HasVisibleListWidget(base, holder, &mgr_widget);
+                if (!g_s2_mgr_baseline_set && !paused_overlay && !post_race && sim_dt > 0.0f) {
+                    g_s2_mgr_baseline_set = true;
+                    g_s2_mgr_baseline_holder = holder;
+                    g_s2_mgr_baseline_widget = mgr_widget;
+                    g_s2_mgr_baseline_visible = mgr_visible;
+                }
+                if (!mgr_visible) {
+                    g_s2_mgr_baseline_visible = false;
+                } else {
+                    const bool is_stale = g_s2_mgr_baseline_visible &&
+                                          holder == g_s2_mgr_baseline_holder &&
+                                          mgr_widget == g_s2_mgr_baseline_widget;
+                    if (!is_stale) {
+                        mgr_menu_active = true;
+                    }
+                }
+            }
+
+            // 3) Reconcile post-race latch if a post-race UI screen appeared and then closed.
+            const bool live_ui_menu = live_draw_menu || mgr_menu_active;
+            if (post_race) {
+                if (live_ui_menu || paused_overlay) {
+                    post_race_saw_ui = true;
+                    post_race_ui_gone_ticks = 0;
+                } else if (post_race_saw_ui && sim_dt > 0.0f) {
+                    if (++post_race_ui_gone_ticks >= 20u) {
+                        g_post_race_menu.store(false, std::memory_order_release);
+                        post_race = false;
+                        post_race_saw_ui = false;
+                        post_race_ui_gone_ticks = 0;
+                        LOGR("MC3: post-race UI closed -> post_race_menu=0");
+                    }
+                }
+            } else {
+                post_race_saw_ui = false;
+                post_race_ui_gone_ticks = 0;
+            }
+        }
+
+        const bool menu_overlay = paused_overlay || live_draw_menu || mgr_menu_active || post_race;
         input::UiMode target_mode = input::GetUiMode();
-        if (in_world && !paused_overlay && sim_dt > 0.0f) {
+        if (in_world && !menu_overlay && sim_dt > 0.0f) {
             zero_dt_ticks = 0;
+            ++s2_drive_ticks;
             target_mode = input::UiMode::Driving;
             ++drive_ticks;
             if (drive_ticks == 300) dsound::LogDrivingSnapshot("drive+5s");
             else if (drive_ticks == 900) dsound::LogDrivingSnapshot("drive+15s");
-        } else if (!in_world || paused_overlay || ++zero_dt_ticks >= 4) {
+        } else if (!in_world || menu_overlay || ++zero_dt_ticks >= 4) {
             target_mode = input::UiMode::Menu;
         }
         input::SetUiMode(target_mode);
         const int mode_int = static_cast<int>(target_mode);
         if (mode_int != last_ui_mode) {
             last_ui_mode = mode_int;
-            LOGR("MC3: ui_mode -> %s (state=%u pause_flag=%u pause_loop=%u dt=%.4f)",
+            LOGR("MC3: ui_mode -> %s (state=%u pause=%u/%u movie=%u draw=%u(list=%u,vt=%08X) mgr=%u post_race=%u dt=%.4f)",
                  target_mode == input::UiMode::Driving ? "Driving" : "Menu",
-                 ctx.eax, unsigned(pause_flag), unsigned(pause_loop), sim_dt);
+                 ctx.eax, unsigned(pause_flag), unsigned(pause_loop), unsigned(movie_playing),
+                 unsigned(live_draw_menu), unsigned(g_s2_menu_draw_has_list), g_s2_menu_draw_vt,
+                 unsigned(mgr_menu_active), unsigned(post_race), sim_dt);
         }
     }
 
@@ -492,7 +656,85 @@ void Mc3FlashDrawProbe(X86Context& ctx, uint8_t* base) {
 #endif
 }
 
+void Mc3NotifyReportRaceResult(uint32_t result_code, bool entering) {
+    if (entering) {
+        g_in_report_race_result.fetch_add(1, std::memory_order_acq_rel);
+        // 0 = Win, 1 = Lost: MC3 opens Post-Race Results/Unlocks/Menu while state stays 2.
+        // 2 = Cancelled, 3 = Retry: race exited/restarted immediately.
+        if (result_code == 0u || result_code == 1u) {
+            g_post_race_menu.store(true, std::memory_order_release);
+            g_post_race_tick.store(g_main_loop_tick.load(std::memory_order_relaxed), std::memory_order_release);
+            LOGR("MC3: ReportRaceResult code=%u -> post_race_menu=1", result_code);
+        } else if (g_post_race_menu.exchange(false, std::memory_order_acq_rel)) {
+            LOGR("MC3: ReportRaceResult code=%u -> post_race_menu=0", result_code);
+        }
+    } else {
+        g_in_report_race_result.fetch_sub(1, std::memory_order_acq_rel);
+    }
+}
+
+void Mc3NotifyRaceSessionStarting(const char* source) {
+    if (g_in_report_race_result.load(std::memory_order_acquire) != 0u) return;
+    if (!g_post_race_menu.load(std::memory_order_acquire)) return;
+    const uint64_t now_tick = g_main_loop_tick.load(std::memory_order_relaxed);
+    const uint64_t start_tick = g_post_race_tick.load(std::memory_order_acquire);
+    if (now_tick >= start_tick && (now_tick - start_tick) >= 90u) {
+        if (g_post_race_menu.exchange(false, std::memory_order_acq_rel)) {
+            LOGR("MC3: %s -> post_race_menu=0", source ? source : "session");
+        }
+    }
+}
+
+// Track native race/cruise session starts so the post-race menu latch clears
+// cleanly if the player selects Continue/Cruise or Restart without leaving state 2.
+X86_FUNC(sub_0026B8E0) {
+    Mc3NotifyRaceSessionStarting("InitFromCityRace");
+    __imp__sub_0026B8E0(ctx, base);
+}
+
+#ifndef _WIN32
+X86_FUNC(sub_00277EE0) {
+    const uint32_t result_code = (base && mem::IsCommitted(ctx.esp + 4u)) ? X86_MEM32(ctx.esp + 4u) : 0xFFFFFFFFu;
+    Mc3NotifyReportRaceResult(result_code, true);
+    __imp__sub_00277EE0(ctx, base);
+    Mc3NotifyReportRaceResult(result_code, false);
+}
+
+X86_FUNC(sub_00278270) {
+    Mc3NotifyRaceSessionStarting("SetupNextCareerEvent");
+    __imp__sub_00278270(ctx, base);
+}
+
+X86_FUNC(sub_001CD73A) {
+    Mc3NotifyRaceSessionStarting("SetupCareerRace");
+    __imp__sub_001CD73A(ctx, base);
+}
+#endif
+
 void Mc3MenuDrawProbe(X86Context& ctx, uint8_t* base) {
+    if (base && mem::IsCommitted(0x557ED0u)) {
+        const uint32_t state_obj = X86_MEM32(0x557ED0u);
+        const uint32_t state = ValidGuestRange(state_obj, 16u) ? X86_MEM32(state_obj + 4u) : ~0u;
+        if (state == 2u) {
+            const uint32_t self = ctx.ecx;
+            if (ValidGuestRange(self, 0x100u)) {
+                const uint8_t flags = X86_MEM8(self + 0x44u);
+                if ((flags & 1u) != 0u) {
+                    const uint64_t tick = g_main_loop_tick.load(std::memory_order_relaxed);
+                    const bool has_list = HasVisibleListWidget(base, self);
+                    const uint32_t vt = X86_MEM32(self);
+                    if (g_s2_menu_draw_tick != tick) {
+                        g_s2_menu_draw_tick = tick;
+                        g_s2_menu_draw_vt = vt;
+                        g_s2_menu_draw_has_list = has_list;
+                    } else if (has_list && !g_s2_menu_draw_has_list) {
+                        g_s2_menu_draw_vt = vt;
+                        g_s2_menu_draw_has_list = true;
+                    }
+                }
+            }
+        }
+    }
 #ifdef _WIN32
     static uint32_t calls = 0;
     static uint32_t last_self = 0;
@@ -504,9 +746,6 @@ void Mc3MenuDrawProbe(X86Context& ctx, uint8_t* base) {
         LOGE("MC3 frontend: menu Draw state=%u self=%08X vtable=%08X",
              state, ctx.ecx, X86_MEM32(ctx.ecx));
     last_self = ctx.ecx;
-#else
-    (void)ctx;
-    (void)base;
 #endif
 }
 

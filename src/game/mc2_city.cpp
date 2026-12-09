@@ -50,6 +50,9 @@
 
 using mc2::kMc3Cars;
 
+void Mc3NotifyReportRaceResult(uint32_t result_code, bool entering);
+void Mc3NotifyRaceSessionStarting(const char* source);
+
 // the game's own functions the collision and MC2 Career hooks call (generated code)
 X86_EXTERN_FUNC(sub_001A2280);        // Stream::Open(path, read)
 X86_EXTERN_FUNC(__imp__sub_001A2280);
@@ -1260,6 +1263,7 @@ X86_FUNC(sub_0027F030) {
 // Override mcRaceManager::SetupCareerRace (0x1CD73A) to safely bypass MC3 career event setup [edx+0x2C]
 // when launching an MC2 city in Career mode.
 X86_FUNC(sub_001CD73A) {
+    Mc3NotifyRaceSessionStarting("SetupCareerRace");
     uint32_t saved_mode = X86_MEM32(0x0053F2D4);
     if (g_mc2_active_city.load() >= 0 || g_mc2_career_mode) {
         // MC2 race records have no matching MC3 career event object. The
@@ -2143,6 +2147,7 @@ X86_FUNC(sub_00021410) {
 }
 
 X86_FUNC(sub_00278270) {
+    Mc3NotifyRaceSessionStarting("SetupNextCareerEvent");
     if (g_enabled && g_mc2_career_mode) {
         SaveRetailCareer(base);
         int career_city = mc2::GetCurrentCareerCity();
@@ -2191,12 +2196,16 @@ X86_FUNC(sub_00278270) {
 }
 
 X86_FUNC(sub_00277EE0) {
+    const uint32_t result_code = (base && mem::IsCommitted(ctx.esp + 4u)) ? X86_MEM32(ctx.esp + 4u) : 0xFFFFFFFFu;
+    Mc3NotifyReportRaceResult(result_code, true);
     if (g_enabled && g_mc2_career_mode) {
         mc2::HandleReportRaceResult(ctx, base);
         Retail(ctx, base, false, [&] { __imp__sub_00277EE0(ctx, base); });  // the retail report saves the profile
+        Mc3NotifyReportRaceResult(result_code, false);
         return;
     }
     __imp__sub_00277EE0(ctx, base);
+    Mc3NotifyReportRaceResult(result_code, false);
 }
 #else
 #include "cpu/x86_context.h"
